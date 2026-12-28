@@ -25,6 +25,8 @@ import logging
 import math
 from typing import Optional
 
+import numpy as np
+
 from lbfgsb._numba_helpers import njit
 from lbfgsb.backend import Backend, get_backend
 from lbfgsb.dcsrch import DcsrchState, dcsrch
@@ -139,8 +141,6 @@ def _max_allowed_steplength_numba(
     n_iter: int,
 ) -> float:
     """Numba-JIT version of :func:`max_allowed_steplength`."""
-    import numpy as np  # numba sees real numpy
-
     if n_iter == 0:
         return 1.0
     if not np.isfinite(max_steplength) or max_steplength <= 0.0:
