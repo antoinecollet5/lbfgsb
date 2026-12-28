@@ -87,8 +87,8 @@ lint = [
     "pre-commit",
     "pre-commit-hooks",
     "codespell>=2.1.0",
-    "ruff",
-    "ty ; python_version > '3.7'",
+    "ruff==0.15.16",
+    "ty==1.5.0 ; python_version > '3.7'",
 ]
 install = ["pip", "wheel"]
 
