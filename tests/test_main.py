@@ -2,6 +2,7 @@
 # Copyright (c) 2025 Antoine COLLET
 
 import copy
+import functools
 import logging
 import re
 from typing import Deque
@@ -607,18 +608,20 @@ def test_initialize_X_and_G_restores_correction_pairs(maxiter: int) -> None:
 
 def test_stepwise_restarts_match_single_run() -> None:
     """Restarting from a checkpoint at every iteration must not change the path."""
-    kwargs = dict(fun=rosen, jac=rosen_der, ftol=0.0, gtol=0.0, is_use_numba_jit=False)
+    solve = functools.partial(
+        minimize_lbfgsb,
+        fun=rosen,
+        jac=rosen_der,
+        ftol=0.0,
+        gtol=0.0,
+        is_use_numba_jit=False,
+    )
     x0 = np.full(10, -1.0)
-    ref = minimize_lbfgsb(x0=x0, maxiter=40, **kwargs)  # type: ignore[arg-type]
+    ref = solve(x0=x0, maxiter=40)
     ckp = None
     x = x0
     for k in range(1, 41):
-        ckp = minimize_lbfgsb(
-            x0=x,
-            checkpoint=ckp,
-            maxiter=k,
-            **kwargs,  # type: ignore[arg-type]
-        )
+        ckp = solve(x0=x, checkpoint=ckp, maxiter=k)
         x = ckp.x
     np.testing.assert_allclose(ckp.fun, ref.fun, rtol=1e-6)
     np.testing.assert_allclose(ckp.x, ref.x, rtol=1e-6, atol=1e-8)

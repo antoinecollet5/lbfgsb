@@ -46,7 +46,10 @@ def test_benchmark_functions(function: Callable, gradient: Callable) -> None:
     x = np.array([7.0, 1.0, 2.0, 3.0, 9.0])
 
     np.testing.assert_allclose(
-        gradient(x), nd.Gradient(function, step=1e-5)(x), atol=1e-5, rtol=1e-5
+        gradient(x),
+        np.asarray(nd.Gradient(function, step=1e-5)(x)),
+        atol=1e-5,
+        rtol=1e-5,
     )
 
 
@@ -68,7 +71,7 @@ def test_multidim_rosenbrock() -> None:
 
     np.testing.assert_allclose(
         rosenbrock_grad(x0),
-        nd.Gradient(rosenbrock, step=1e-5)(x0),
+        np.asarray(nd.Gradient(rosenbrock, step=1e-5)(x0)),
         atol=1e-5,
         rtol=1e-5,
     )
