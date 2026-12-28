@@ -2,6 +2,16 @@
 Changelog
 ==============
 
+1.1.1 (2026-12-28)
+------------------
+
+Fixed
+~~~~~
+
+* Fixed the restoration of the correction pairs when restarting from a
+  ``checkpoint``: past points and gradients were rebuilt in the wrong order as soon
+  as two or more pairs were stored, which corrupted the L-BFGS approximation.
+
 1.1.0 (2026-06-05)
 ------------------
 
