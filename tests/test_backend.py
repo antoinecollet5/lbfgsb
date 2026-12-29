@@ -19,7 +19,7 @@ from lbfgsb.backend import NumpyBackend, get_backend, register_backend
 from scipy.optimize import OptimizeResult
 
 from . import fake_cupy
-from .conftest import Library
+from .conftest import Library, import_library
 
 N = 40
 
@@ -404,3 +404,18 @@ def test_minimizations_in_parallel(lib: Library) -> None:
         for (x, nit), (x_ref, nit_ref) in zip(pool.map(solve, seeds), expected):
             assert nit == nit_ref
             np.testing.assert_allclose(x, x_ref, rtol=1e-8, atol=1e-10)
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")  # raised by CuPy itself
+def test_cupy_stand_in() -> None:
+    """The stand-in must not have more functions than CuPy. No GPU is required."""
+    cupy = import_library("cupy")
+    for name in (*fake_cupy._FUNCTIONS, "asarray", "asnumpy", "finfo"):
+        assert hasattr(cupy, name), name
+    python_attributes = {*dir(type("Empty", (), {})), "_a"}
+    for name in set(dir(fake_cupy.ndarray)) - python_attributes:
+        assert hasattr(cupy.ndarray, name), name
+    assert hasattr(cupy.cuda.Device, "__enter__")
+
+    # The backend can be built from the real library
+    assert backend_module._make_cupy_backend().__type__ is cupy.ndarray

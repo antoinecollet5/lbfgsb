@@ -125,12 +125,69 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
 
+  # The runners have no GPU: the libraries are tested on CPU. CuPy cannot be executed, but
+  # it is checked that the stand-in used by the tests has the same functions.
+  tests-backends:
+    runs-on: ubuntu-22.04
+    needs:
+      - static_analysis
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - library: jax
+            packages: jax
+          - library: torch
+            packages: torch --index-url https://download.pytorch.org/whl/cpu
+          - library: tensorflow
+            # TensorFlow 2.22 cannot be imported with more recent versions of NumPy
+            packages: tensorflow "numpy<2.4"
+          - library: cupy
+            packages: cupy-cuda12x
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install uv + deps
+        run: |
+          pip install uv
+          uv venv --python "$(which python)"
+          uv pip install -e ".[tests]"
+          uv pip install ${{ matrix.packages }}
+
+      - name: Run tests with coverage
+        env:
+          COVERAGE_FILE: .coverage.${{ matrix.library }}
+          # Fail instead of skipping the tests if the library cannot be imported
+          LBFGSB_REQUIRED_LIBRARY: ${{ matrix.library }}
+          TF_CPP_MIN_LOG_LEVEL: 3
+        # --no-sync: do not modify the versions installed above
+        run: |
+          uv run --no-sync pytest \
+            --cov=lbfgsb \
+            --cov-config=.coveragerc \
+            --cov-report=term \
+            --color=yes
+
+      - name: Upload coverage artifact
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: coverage-${{ matrix.library }}
+          path: ${{ github.workspace }}/.coverage.${{ matrix.library }}
+          include-hidden-files: true
+          if-no-files-found: error
 
   coverage-merge:
     runs-on: ubuntu-22.04
     needs:
       - tests-legacy
       - tests
+      - tests-backends
 
     steps:
       - uses: actions/checkout@v5
