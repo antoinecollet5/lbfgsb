@@ -14,7 +14,7 @@ def _():
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    Autre implementation:
+    Other implementation:
     https://github.com/stephenbeckr/L-BFGS-B-C/blob/master/src/subalgorithms.c
     """)
 
@@ -22,12 +22,12 @@ def _(mo):
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    L'implementation d'un L-BFGS-B n'est pas triviale. Si l'article de fondateur est très didactique et explicite, le code de référence, l'algorithme 778 est écrit en Fortran 77 et possède de nombreuses optimizations rendent sa compréhension, sa modification ou encore sa reproduction difficile. Pour des raisons de flexibilité, nous avons choisit une réimplementation en Python, s'appuyant sur numpy et scipy. Le code produit, bien que plus gourmand en mémoire, donne globallement les mêmes résultats (nombre d'évaluations de fonction, gradient et justesse des résultats). Ajouter les 10 cas tests.
+    Implementing L-BFGS-B is not trivial. While the founding article is very didactic and explicit, the reference code, Algorithm 778, is written in Fortran 77 and contains many optimizations which make it difficult to understand, to modify and to reproduce. For the sake of flexibility, we chose to reimplement it in Python, relying on numpy and scipy. Although it uses more memory, the resulting code gives broadly the same results (number of function and gradient evaluations, and accuracy of the results). TODO: add the 10 test cases.
 
-    Nous précisons ici deux éléments importants.
-    En particulier, deux éléments initialement non présent dans l'article original ne sont que vaguement évoqué dans les articles de mise à jour. La denrière ayant été faite en 2011, portant le code dans sa version 3.0.
+    Here, we give details about two important elements.
+    In particular, two elements which were not in the original article are only vaguely mentioned in the update articles, the last of which was published in 2011 and brought the code to version 3.0.
 
-    L'intégralité du code est facile à comprendre. Il n'y a qu'un point un peu plus compliqué, et nous le détaillons ici:
+    The whole code is easy to understand. Only one point is a bit more complicated, and we detail it here:
     """)
 
 
@@ -36,7 +36,7 @@ def _(mo):
     mo.md(r"""
     # Optimization 1
 
-    La première otpimization intervient dans la recherche des points de cauchy généralisés. Dans la section 4 de [1], Le calcul de la dérivée seconde $f''$ fait intervenir la matrice $\mathbf{M}$
+    The first optimization occurs in the search for the generalized Cauchy points. In section 4 of [1], the computation of the second derivative $f''$ involves the matrix $\mathbf{M}$
 
     $$
     f'' = \theta \mathbf{d}^{\mathrm{T}}\mathbf{d} - \mathbf{d}^{\mathrm{T}}\mathbf{WMW}^{T}\mathbf{d}
@@ -47,7 +47,7 @@ def _(mo):
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    En suivant la notation du papier mais en omettant l'indice $k$, la matrice $\mathbf{M}$ est définie par l'équation 3.4,  $\mathbf{M} = \begin{pmatrix} - \mathbf{D} & \mathbf{L}^{\mathrm{T}} \\ \mathbf{L} & \theta \mathbf{S}_{T}\mathbf{S} \end{pmatrix}^{-1}$ et a une dimension (2m, 2m), m étant le nombre de corrections apportées à l'approximation du Hessien. Cette matrice n'est pas définie positive mais ces quatres blocks le sont. On peut donc effectuer une factorization de cholesky à partir des sous blocks.
+    Following the notation of the paper but omitting the index $k$, the matrix $\mathbf{M}$ is defined by equation 3.4, $\mathbf{M} = \begin{pmatrix} - \mathbf{D} & \mathbf{L}^{\mathrm{T}} \\ \mathbf{L} & \theta \mathbf{S}_{T}\mathbf{S} \end{pmatrix}^{-1}$ and has dimensions (2m, 2m), m being the number of corrections made to the approximation of the Hessian. This matrix is not positive definite but its four blocks are. A Cholesky factorization can thus be performed from the sub-blocks.
     """)
 
 
@@ -63,7 +63,7 @@ def _(mo):
       \begin{pmatrix} 1 & \mathbf{K}_{11}^{-1} \mathbf{K}_{21}^{\mathrm{T}} \\ 0 & 1 \end{pmatrix}
     $$
 
-    where $\mathbf{P} = \mathbf{K}_{22} - \mathbf{K}_{21} \mathbf{K}_{11}^{-1} \mathbf{K}_{21}^{\mathrm{T}}$ is the Schur complement. Clearly one need $\mathbf{K}_{11}^{-1}$ and $\mathbf{P}^{-1}$ to solve using this factorization.
+    where $\mathbf{P} = \mathbf{K}_{22} - \mathbf{K}_{21} \mathbf{K}_{11}^{-1} \mathbf{K}_{21}^{\mathrm{T}}$ is the Schur complement. Clearly, one needs $\mathbf{K}_{11}^{-1}$ and $\mathbf{P}^{-1}$ to solve using this factorization.
 
     Substituting $\mathbf{K}_{11} = \mathbf{L}_{11} \mathbf{L}_{11}^{\mathrm{T}}$ and $\mathbf{P} = \mathbf{L}_P \mathbf{L}_P^{\mathrm{T}}$ into the factorization above, we obtain the Cholesky factorization [1]:
 
@@ -135,7 +135,7 @@ def _(mo):
     # Optimization 2
 
     Section 5 of Byrd et al. [1995] describes three methods for performing the subspace minimization: direct primal, primal CG, and dual.
-    As explained by Zhu et al. (1997), "primal and dual can be implemented in a unified framework in which they are very similar; they require essentially the same amount of computation and perform equally well in practice". As a consequence, the current L-BFGS-B code (887) uses only the primal method for subspace minimization. However, the resolution differs a bit from the original paper (recipe given in pages 11-12). Indeed, Zhu et al. 1997, Zhu et al (1997) explain that in eq . 5.11
+    As explained by Zhu et al. (1997), "primal and dual can be implemented in a unified framework in which they are very similar; they require essentially the same amount of computation and perform equally well in practice". As a consequence, the current L-BFGS-B code (887) uses only the primal method for subspace minimization. However, the resolution differs a bit from the original paper (recipe given in pages 11-12). Indeed, Zhu et al. (1997) explain that eq. 5.11
     """)
 
 
@@ -146,7 +146,7 @@ def _(mo):
         \hat{\mathbf{d}}^{u} = \dfrac{1}{\theta}\hat{\mathbf{r}}^{c}+\dfrac{1}{\theta^{2}}\mathbf{Z}^{\mathrm{T}}\mathbf{W}\left(\mathbf{I} - \dfrac{1}{\theta}\mathbf{MW}^{\mathrm{T}}\mathbf{ZZ}^{\mathrm{T}}\mathbf{W}\right)^{-1}\mathbf{M} \mathbf{W}^{\mathrm{T}}\mathbf{Z}\hat{\mathbf{r}}^{c}
     $$
 
-    Can actually be written as
+    can actually be written as
 
     $$
         \hat{\mathbf{d}}^{u} = \dfrac{1}{\theta}\hat{\mathbf{r}}^{c}+\dfrac{1}{\theta^{2}}\mathbf{Z}^{\mathrm{T}}\mathbf{W}\mathbf{K}^{-1} \mathbf{W}^{\mathrm{T}}\mathbf{Z}\hat{\mathbf{r}}^{c}
@@ -174,14 +174,14 @@ def _(mo):
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    L'approche est un peu différente du cas précédent, car le terme $\mathbf{D} + \dfrac{1}{\theta}\mathbf{Y}^{\mathrm{T}}\mathbf{ZZ}^{\mathrm{T}}\mathbf{Y}$ est défini positif et peut donc être factorisé, mais pas son opposé. La factorization sera donc de la forme $\mathbf{L}_K\mathbf{E}\mathbf{L}_K^{T}$ avec $\mathbf{E} = \begin{pmatrix} -\mathbf{I} & 0 \\ 0 & \mathbf{I} \end{pmatrix}$
+    The approach is slightly different from the previous case, because the term $\mathbf{D} + \dfrac{1}{\theta}\mathbf{Y}^{\mathrm{T}}\mathbf{ZZ}^{\mathrm{T}}\mathbf{Y}$ is positive definite and can thus be factorized, but its opposite cannot. The factorization will therefore have the form $\mathbf{L}_K\mathbf{E}\mathbf{L}_K^{T}$ with $\mathbf{E} = \begin{pmatrix} -\mathbf{I} & 0 \\ 0 & \mathbf{I} \end{pmatrix}$
     """)
 
 
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    En notant utilisant la notation finale voulue:
+    Using the desired final notation:
 
     $$
     \begin{aligned}
@@ -196,7 +196,7 @@ def _(mo):
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    Par identification, on obtient alors en trois étapes successives:
+    By identification, we then obtain in three successive steps:
 
     - $\mathbf{L}_{11}$ the lower triangle of the cholesky factorization of $\mathbf{D} + \dfrac{1}{\theta}\mathbf{Y}^{\mathrm{T}}\mathbf{ZZ}^{\mathrm{T}}\mathbf{Y}$
     """)
