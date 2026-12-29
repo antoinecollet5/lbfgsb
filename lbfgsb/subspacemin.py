@@ -20,9 +20,11 @@ Functions
    :toctree: _autosummary
 
     get_freev
+    form_k
     form_k_from_wm
     form_k_from_za
     factorize_k
+    minimize_over_free_variables
     subspace_minimization
 
 Reference:
@@ -33,40 +35,44 @@ convex quadratic problems.
 """
 
 import logging
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
-import numpy as _np  # real numpy — only for np.isin, np.arange, np.testing (index ops)
+import numpy as np
 
-from lbfgsb._numba_helpers import njit
-from lbfgsb.backend import Backend, NumbaBackend, get_backend
-from lbfgsb.bfgsmats import LBFGSB_MATRICES, bmv, bmv_numba
-from lbfgsb.types import AnyArray, NDArrayFloat, NDArrayInt
+from lbfgsb.backend import Backend, get_backend, to_host
+from lbfgsb.bfgsmats import (
+    LBFGSB_MATRICES,
+    bmv,
+    cholesky_lower,
+    solve_triangular,
+)
+from lbfgsb.types import Array, NDArrayFloat, NDArrayInt
 
 
 def get_freev(
-    x_cp: NDArrayFloat,
-    lb: NDArrayFloat,
-    ub: NDArrayFloat,
+    x_cp: Array,
+    lb: Array,
+    ub: Array,
     iter: int,
     free_vars_old: Optional[NDArrayInt] = None,
     iprint: int = -1,
     logger: Optional[logging.Logger] = None,
 ) -> Tuple[NDArrayInt, NDArrayInt]:
     """
-    Get the free variables and build sparse Z and A matrices.
+    Get the indices of the free and of the active variables.
 
     Parameters
     ----------
-    x_cp : NDArrayFloat
+    x_cp : Array
         Generalized cauchy point.
-    lb : NDArrayFloat
+    lb : Array
         Lower bounds.
-    ub : NDArrayFloat
+    ub : Array
         Upper bounds.
-    free_vars_old : NDArrayInt
-        Free variables at x_cp at the previous iteration.
     iter : int
         Iteration number.
+    free_vars_old : NDArrayInt
+        Free variables at x_cp at the previous iteration.
     iprint : int, optional
         Controls the frequency of output. ``iprint < 0`` means no output;
         ``iprint = 0``    print only one line at the last iteration;
@@ -78,24 +84,23 @@ def get_freev(
 
     Returns
     -------
-    Tuple[NDArrayInt, spmatrix, spmatrix]
-        The free variables and sparse matrices Z and A.
+    Tuple[NDArrayInt, NDArrayInt]
+        The indices of the free variables and of the active variables, on the host.
     """
-    # number of variables
-    n: int = x_cp.size
-
+    nx = get_backend(x_cp)
     # Array of free variable and active variable indices (from 0 to n-1)
-    free_vars: NDArrayInt = ((x_cp != ub) & (x_cp != lb)).nonzero()[0]
-    active_vars: NDArrayInt = (~_np.isin(_np.arange(n), free_vars)).nonzero()[0]
+    is_free = nx.to_numpy((x_cp != ub) & (x_cp != lb))
+    free_vars: NDArrayInt = np.flatnonzero(is_free)
+    active_vars: NDArrayInt = np.flatnonzero(~is_free)
 
     # Some display
     # 1) Indicate which variable is leaving the free variables and which is
     # entering the free variables -> Not for the first iteration
     if iprint > 100 and iter > 0 and free_vars_old is not None and logger is not None:
         # Variables leaving the free variables
-        leaving_vars = active_vars[_np.isin(active_vars, free_vars_old)]
+        leaving_vars = active_vars[np.isin(active_vars, free_vars_old)]
         logger.info(f"Variables leaving the free variables set = {leaving_vars}")
-        entering_vars = free_vars[~_np.isin(free_vars, free_vars_old)]
+        entering_vars = free_vars[~np.isin(free_vars, free_vars_old)]
 
         logger.info(f"Variables entering the free variables set = {entering_vars}")
         logger.info(
@@ -116,15 +121,35 @@ def form_k(
     mats: LBFGSB_MATRICES,
     is_assert_correct: bool = True,
 ) -> NDArrayFloat:
-    """ """
+    r"""
+    Form the matrix K, and optionally check it. See :func:`form_k_from_za`.
+
+    Parameters
+    ----------
+    free_vars : NDArrayInt
+        Indices of the free variables.
+    active_vars : NDArrayInt
+        Indices of the active variables.
+    WTZ : NDArrayFloat
+        Rows of W for the free variables, transposed. Shape (2m, n_free).
+    mats : LBFGSB_MATRICES
+        L-BFGS matrices.
+    is_assert_correct : bool
+        Whether to compare K with :func:`form_k_from_wm`. The default is True.
+    """
     # Construct K = M^{-1}(I - 1/theta M WT Z @ ZT @ W))
     K = form_k_from_za(
         free_vars, active_vars, mats.Y, mats.S, mats.D, mats.L, mats.theta
     )
     if is_assert_correct:
-        K_wm = form_k_from_wm(WTZ, mats.invMfactors, mats.theta)
-        _np.testing.assert_allclose(K, K_wm, atol=1e-8)
+        check_k(K, WTZ, mats)
     return K
+
+
+def check_k(K: NDArrayFloat, WTZ: NDArrayFloat, mats: LBFGSB_MATRICES) -> None:
+    """Raise an AssertionError if K differs from its definition."""
+    K_wm = form_k_from_wm(WTZ, mats.invMfactors, mats.theta)
+    np.testing.assert_allclose(K, K_wm, atol=1e-8)
 
 
 def form_k_from_za(
@@ -152,32 +177,40 @@ def form_k_from_za(
 
     Parameters
     ----------
+    free_vars : NDArrayInt
+        Indices of the free variables.
+    active_vars : NDArrayInt
+        Indices of the active variables.
+    Y, S : NDArrayFloat
+        Correction matrices with shape (n, m).
+    D, L : NDArrayFloat
+        Diagonal and strictly lower triangular parts of S^T Y.
+    theta : float
+        L-BFGS float parameter.
     """
-    if len(free_vars) == 0:
-        YTZZTY = _np.zeros((Y.shape[1], Y.shape[1]))
-        STZZTY = _np.zeros((Y.shape[1], Y.shape[1]))
-    else:
-        ZZTY = _np.zeros(_np.shape(Y), dtype=_np.float64)
-        ZZTY[free_vars, :] = Y[free_vars, :]
-        YTZZTY = Y.T @ ZZTY
-        STZZTY = S.T @ ZZTY
+    Y_free = Y[free_vars, :]
+    S_active = S[active_vars, :]
+    return assemble_k(
+        Y_free.T @ Y_free,
+        S[free_vars, :].T @ Y_free,
+        S_active.T @ S_active,
+        D,
+        L,
+        theta,
+    )
 
-    if len(active_vars) == 0:
-        STAATS = _np.zeros((S.shape[1], S.shape[1]))
-    else:
-        AATS = _np.zeros(_np.shape(S), dtype=_np.float64)
-        AATS[active_vars, :] = S[active_vars, :]
-        STAATS = S.T @ AATS
 
-    m = L.shape[0]
-    K = _np.zeros((m * 2, m * 2))
-
-    K[:m, :m] = -D - (1.0 / theta) * YTZZTY
-    K[:m, m:] = (L - STZZTY).T
-    K[m:, :m] = L - STZZTY
-    K[m:, m:] = theta * STAATS
-
-    return K
+def assemble_k(
+    YTZZTY: NDArrayFloat,
+    STZZTY: NDArrayFloat,
+    STAATS: NDArrayFloat,
+    D: NDArrayFloat,
+    L: NDArrayFloat,
+    theta: float,
+) -> NDArrayFloat:
+    """Form the matrix K from the products restricted to free/active variables."""
+    K21 = L - STZZTY
+    return np.block([[-D - YTZZTY / theta, K21.T], [K21, theta * STAATS]])
 
 
 def form_k_from_wm(
@@ -199,7 +232,7 @@ def form_k_from_wm(
     Parameters
     ----------
     WTZ : NDArrayFloat
-        Matrix WTZ (TODO: add the shape.)
+        Rows of W for the free variables, transposed. Shape (2m, n_free).
     invMfactors : Tuple[NDArrayFloat, NDArrayFloat]
         LU factorization of the inverse of the middle matrix M.
     theta : float
@@ -212,44 +245,15 @@ def form_k_from_wm(
     """
     # Instead we build K directly as M^{-1}(I - 1/theta M WT Z @ ZT @ W))
     K = invMfactors[0] @ invMfactors[1]
-    N = -1 / theta * bmv(invMfactors, WTZ.dot(_np.transpose(WTZ)))
-    _np.fill_diagonal(N, N.diagonal() + 1)
+    N = -1 / theta * bmv(invMfactors, WTZ @ WTZ.T)
+    np.fill_diagonal(N, N.diagonal() + 1)
     return K @ N
-
-
-@njit(cache=True)
-def solve_triangular_numba(
-    L: NDArrayFloat, v: NDArrayFloat, lower: bool = True
-) -> NDArrayFloat:
-    """
-    Numba replacement for:
-        solve_triangular(U, lower=False)
-    """
-    n = v.size
-    y = _np.empty(n)
-
-    if lower:
-        # Forward solve: L y = v
-        for i in range(n):
-            s = v[i]
-            for j in range(i):
-                s -= L[i, j] * y[j]
-            y[i] = s / L[i, i]
-    else:
-        # Backward solve: U p = y
-        for i in range(n - 1, -1, -1):
-            s = v[i]
-            for j in range(i + 1, n):
-                s -= L[i, j] * y[j]
-            y[i] = s / L[i, i]
-
-    return y
 
 
 def factorize_k(
     K: NDArrayFloat,
     is_assert_correct: bool = True,
-) -> Optional[NDArrayFloat]:
+) -> NDArrayFloat:
     """
     Return the L with LEL^T factorization of the indefinite matrix K.
 
@@ -270,13 +274,13 @@ def factorize_k(
 
     Returns
     -------
-    Optional[NDArrayFloat]
+    NDArrayFloat
         LK, the lower triangle of the matrix factorization K = LK @ E @ LK.T
     """
     # The factorization only makes sense if K is at least (2, 2).
     if K.size < 4:
         assert K.size == 1
-        return _np.sqrt(K)
+        return np.sqrt(K)
 
     # Extract the subblocks of K with K12 = K21.T (K is symmetric)
     m = int(K.shape[0] / 2)
@@ -286,47 +290,204 @@ def factorize_k(
 
     # LK is a lower triangle of the matrix factorization LK @ E @ LK.T
     # Initiate the array
-    LK = _np.zeros((2 * m, 2 * m), dtype=_np.float64)
+    LK = np.zeros((2 * m, 2 * m), dtype=np.float64)
 
     # Form L, the lower part of LL' = D+Y' ZZ'Y/theta
-    # NOTE: overwrite_a=False was deleted here, unsure if this is right
-    import scipy.linalg as _sla
-
-    L11 = _sla.cholesky(K11, lower=True)
+    L11 = cholesky_lower(K11)
     # Top-left
     LK[:m, :m] = L11
 
     # then form L^-1(-L_a'+R_z') in the (1,2) block.
-    L12 = _sla.solve_triangular(L11, K12, lower=True, trans="N")
+    L12 = solve_triangular(L11, K12, lower=True)
     # Top-right
     LK[m:, :m] = L12.T
 
     # Form L22 from S'AA'S*theta + (L^-1(-L_a'+R_z'))'L^-1(-L_a'+R_z')
     # Bottom-right
-    LK[m:, m:] = _sla.cholesky(K22 + L12.T @ L12, lower=True)
+    LK[m:, m:] = cholesky_lower(K22 + L12.T @ L12)
 
     # Test the factorization
     if is_assert_correct:
-        E = _np.identity(n=2 * m)
+        E = np.identity(n=2 * m)
         E[:m, :m] *= -1
-        _np.testing.assert_allclose(LK @ E @ LK.T, K, atol=1e-8)
+        np.testing.assert_allclose(LK @ E @ LK.T, K, atol=1e-8)
     return LK
 
 
+def _free_kernel(nx: Backend, x_cp: Array, lb: Array, ub: Array) -> Any:
+    """Return the mask of free variables, and if there are free/active variables."""
+    is_free: Any = (x_cp != ub) & (x_cp != lb)
+    return is_free, nx.pack(x_cp, nx.any(is_free), nx.any(~is_free))
+
+
+def _reduced_gradient_kernel(
+    nx: Backend,
+    x: Array,
+    xc: Array,
+    grad: Array,
+    is_free: Array,
+    Y: Array,
+    S: Array,
+    theta: float,
+    Mc_Y: Array,
+    Mc_S: Array,
+) -> Any:
+    """Return the gradient of the quadratic model at xc, reduced to free variables."""
+    r = grad + theta * (xc - x - nx.dot(S, Mc_S)) - nx.dot(Y, Mc_Y)
+    r = nx.where(is_free, r, 0.0)
+    return r, nx.pack(x, nx.tdot(Y, r), theta * nx.tdot(S, r))
+
+
+def _masked_gram_kernel(nx: Backend, is_free: Array, Y: Array, S: Array) -> Any:
+    """Return Y^T ZZ^T Y, S^T ZZ^T Y and S^T AA^T S."""
+    mask = is_free[:, None]
+    Y_free = nx.where(mask, Y, 0.0)
+    S_active = nx.where(mask, 0.0, S)
+    return nx.pack(Y, nx.tdot(Y, Y_free), nx.tdot(S, Y_free), nx.tdot(S, S_active))
+
+
+def _newton_kernel(
+    nx: Backend,
+    xc: Array,
+    r: Array,
+    is_free: Array,
+    Y: Array,
+    S: Array,
+    theta: float,
+    v_Y: Array,
+    v_S: Array,
+    lb: Array,
+    ub: Array,
+    x: Array,
+    grad: Array,
+) -> Any:
+    """Move xc along the subspace Newton direction, within the bounds."""
+    # Careful, there is an error in the original paper (the negative sign is
+    # missing) !
+    Wv = nx.dot(Y, v_Y) / theta + nx.dot(S, v_S)
+    d = -(r + nx.where(is_free, Wv, 0.0)) / theta
+    # Projection of the unconstrained minimizer, as in Morales and Nocedal (2011)
+    x_proj = nx.clip(xc + d, lb, ub)
+    # If it does not give a descent direction for the objective function,
+    # we can then backtrack towards the feasible region, if necessary, to obtain
+    # alpha a positive scalar between 0 and 1 -> Eq (5.8)
+    safe_d = nx.where(d == 0.0, 1.0, d)
+    step = nx.where(
+        d > 0.0, (ub - xc) / safe_d, nx.where(d < 0.0, (lb - xc) / safe_d, np.inf)
+    )
+    alpha = nx.min(step)
+    alpha = nx.where(alpha < 1.0, alpha, nx.zeros_like(alpha) + 1.0)
+    # Eq (5.2). The clip only removes rounding errors.
+    x_back = nx.clip(xc + alpha * d, lb, ub)
+    return nx.where(nx.dot(x_proj - x, grad) < 0.0, x_proj, x_back)
+
+
+def _masked_grams(
+    nx: Backend, is_free: Array, is_any_active: bool, mats: LBFGSB_MATRICES
+) -> Tuple[NDArrayFloat, NDArrayFloat, NDArrayFloat]:
+    """Return Y^T ZZ^T Y, S^T ZZ^T Y and S^T AA^T S on the host."""
+    m = mats.S.shape[1]
+    if not is_any_active:
+        # Already known
+        return mats.YTY, mats.STY, np.zeros((m, m))
+    if nx.is_numpy:
+        # Extracting the rows is faster than masking them
+        Y_free, S_active = mats.Y[is_free], mats.S[~is_free]
+        return Y_free.T @ Y_free, mats.S[is_free].T @ Y_free, S_active.T @ S_active
+    YTZZTY, STZZTY, STAATS = nx.unpack(
+        nx.call(_masked_gram_kernel, is_free, mats.Y, mats.S), (m, m), (m, m), (m, m)
+    )
+    return YTZZTY, STZZTY, STAATS
+
+
+def minimize_over_free_variables(
+    x: Array,
+    xc: Array,
+    is_free: Array,
+    is_any_free: bool,
+    is_any_active: bool,
+    c: NDArrayFloat,
+    grad: Array,
+    lb: Array,
+    ub: Array,
+    mats: LBFGSB_MATRICES,
+    is_check_factorizations: bool = False,
+) -> Any:
+    """
+    Compute an approximate solution of the subspace problem.
+
+    The free variables are given as a mask and not as indices. No array with a shape
+    depending on the number of free variables is required, except with NumPy.
+    See :func:`subspace_minimization`, which has the same parameters.
+    """
+    # Direct primal method
+    # d = (1/theta)r + (1/theta*2) Z'WK^(-1)W'Z r.
+    if not is_any_free:
+        return xc
+
+    nx = get_backend(x)
+    m = mats.S.shape[1]
+    # At iter 0, M is [[0.0]] and so is invMfactors
+    Mc = bmv(mats.invMfactors, c) if mats.use_factor else np.zeros(2 * m)
+    r, packed = nx.call(
+        _reduced_gradient_kernel,
+        x,
+        xc,
+        grad,
+        is_free,
+        mats.Y,
+        mats.S,
+        mats.theta,
+        nx.from_numpy(Mc[:m], x),
+        nx.from_numpy(Mc[m:], x),
+    )
+
+    if mats.use_factor:
+        v: NDArrayFloat = nx.unpack(packed, (2 * m,))[0]
+        # Factorization of M^{-1}(I - 1/theta M WT Z @ ZT @ W))
+        K = assemble_k(
+            *_masked_grams(nx, is_free, is_any_active, mats), mats.D, mats.L, mats.theta
+        )
+        if is_check_factorizations:
+            check_k(K, to_host(mats.W)[nx.to_numpy(is_free)].T, mats)
+        # LK is the lowest triangle of the cholesky factorization
+        # of (I - 1/theta M WT Z @ ZT @ W)^{-1} M.
+        LK = factorize_k(K, is_assert_correct=is_check_factorizations)
+        v = solve_triangular(LK, v, lower=True)
+        v[:m] *= -1
+        v = solve_triangular(LK.T, v, lower=False)
+    else:
+        v = np.zeros(2 * m)
+
+    return nx.call(
+        _newton_kernel,
+        xc,
+        r,
+        is_free,
+        mats.Y,
+        mats.S,
+        mats.theta,
+        nx.from_numpy(v[:m], x),
+        nx.from_numpy(v[m:], x),
+        lb,
+        ub,
+        x,
+        grad,
+    )
+
+
 def subspace_minimization(
-    x: AnyArray,
-    xc: AnyArray,
+    x: Array,
+    xc: Array,
     free_vars: NDArrayInt,
     active_vars: NDArrayInt,
-    c: AnyArray,
-    grad: AnyArray,
-    lb: AnyArray,
-    ub: AnyArray,
+    c: NDArrayFloat,
+    grad: Array,
+    lb: Array,
+    ub: Array,
     mats: LBFGSB_MATRICES,
-    nx: Optional[Backend] = None,
     is_check_factorizations: bool = False,
-    is_use_numba_jit: bool = False,
-) -> AnyArray:
+) -> Any:
     r"""
     Computes an approximate solution of the subspace problem.
 
@@ -344,30 +505,30 @@ def subspace_minimization(
 
     Parameters
     ----------
-    x : NDArrayFloat
+    x : Array
         Starting point for the GCP computation
-    xc : NDArrayFloat
+    xc : Array
         Cauchy point.
+    free_vars : NDArrayInt
+        Indices of the free variables, see :func:`get_freev`.
+    active_vars : NDArrayInt
+        Indices of the active variables, see :func:`get_freev`.
     c : NDArrayFloat
         W^T(xc-x), computed with the Cauchy point.
-    grad : NDArrayFloat
+    grad : Array
         Gradient of f(x). grad must be a nonzero vector.
-    lb : NDArrayFloat
+    lb : Array
         Lower bound vector.
-    ub : NDArrayFloat
+    ub : Array
         Upper bound vector.
     mats: LBFGSB_MATRICES
         Wrapper for BFGS matrices.
     is_check_factorizations: bool
         Whether to check the different factorizations performed. The default is False.
-    is_use_numba_jit: bool
-        Whether to use `numba` just-in-time compilation to speed-up the computation
-        intensive part of the algorithm. The default is False.
-        .. versionadded:: 1.0
 
     Returns
     -------
-    NDArrayFloat
+    Array
         xbar
 
     References
@@ -382,109 +543,32 @@ def subspace_minimization(
       FORTRAN routines for large scale bound constrained optimization (2011),
       ACM Transactions on Mathematical Software, 38, 1.
     """
-    # Direct primal method
+    nx = get_backend(x)
+    mask = np.zeros(x.shape[0], dtype=np.float64)
+    mask[free_vars] = 1.0
+    is_free = nx.from_numpy(mask, x) != 0.0
+    return minimize_over_free_variables(
+        x,
+        xc,
+        is_free,
+        len(free_vars) > 0,
+        len(active_vars) > 0,
+        c,
+        grad,
+        lb,
+        ub,
+        mats,
+        is_check_factorizations,
+    )
 
-    if nx is None:
-        nx = get_backend(x)
 
-    use_numba = is_use_numba_jit or isinstance(nx, NumbaBackend)
-    invThet = 1.0 / mats.theta
+def get_free_mask(x_cp: Array, lb: Array, ub: Array) -> Tuple[Any, bool, bool]:
+    """
+    Return the mask of free variables, and whether there are free/active variables.
 
-    # d = (1/theta)r + (1/theta*2) Z'WK^(-1)W'Z r.
-
-    if free_vars.size == 0:
-        return xc
-
-    # ------------------------------------------------------------------
-    # Pre-slice everything ONCE (major speedup)
-    # ------------------------------------------------------------------
-    xc_free = xc[free_vars]
-    ub_free = ub[free_vars]
-    lb_free = lb[free_vars]
-
-    # Same as W.T.dot(Z) but numpy does not handle correctly
-    # numpy_array.dot(sparce_matrix), so we give the responsibility to the
-    # sparse matrix
-    # Note that here, Z is suppose to have a shape (t, n) with t the number
-    # of free_vars and n the number of variables.
-    # WTZ = W.T.dot(Z.todense()) works but this is much less efficient
-    W_free = mats.W[free_vars, :]
-    WTZ = W_free.T  # shape (m, t)
-
-    r = grad + (xc - x) * mats.theta
-    # At iter 0, M is [[0.0]] and so is invMfactors
-    if mats.use_factor:
-        r -= mats.W.dot(bmv(mats.invMfactors, c))
-
-    rHat = r[free_vars]
-    v = WTZ @ rHat
-
-    # Factorization of M^{-1}(I - 1/theta M WT Z @ ZT @ W))
-    if mats.use_factor:
-        K = form_k(
-            free_vars,
-            active_vars,
-            WTZ,
-            mats,
-            is_assert_correct=is_check_factorizations,
-        )
-        # The assertion includes minor overhead
-        LK: Optional[NDArrayFloat] = factorize_k(
-            K, is_assert_correct=is_check_factorizations
-        )
-    else:
-        LK = None
-
-    if LK is not None:
-        # LK is the lowest triangle of the cholesky factorization
-        # of (I - 1/theta M WT Z @ ZT @ W)^{-1} M.
-        if use_numba:
-            v = solve_triangular_numba(LK, v, lower=True)
-        else:
-            v = nx.solve_triangular_l(LK, v)
-        v[: int(LK.shape[0] / 2)] *= -1
-        if use_numba:
-            v = solve_triangular_numba(LK.T, v, lower=False)
-        else:
-            v = nx.solve_triangular_u(LK.T, v)
-    else:
-        # This is less efficient but it should only happen if LK is None, i.e., at
-        # iteration 0
-        if mats.use_factor:
-            if use_numba:
-                v = bmv_numba(*mats.invMfactors, v)
-                N = -bmv_numba(*mats.invMfactors, invThet * (WTZ @ WTZ.T))
-            else:
-                v = bmv(mats.invMfactors, v, nx)
-                N = -bmv(mats.invMfactors, invThet * (WTZ @ WTZ.T), nx)
-        else:
-            M = mats.invMfactors[0] @ mats.invMfactors[1]
-            v = M @ v
-            N = -M @ (invThet * WTZ @ WTZ.T)
-        # Add the identity matrix: this is the same as N = np.eye(N.shape[0]) - M.dot(N)
-        # but much faster
-        N = nx.fill_diagonal(N, float(N.diagonal()[0]) + 1)
-        v = nx.solve(N, v)
-
-    # Careful, there is an error in the original paper (the negative sign is
-    # missing) !
-    dHat = -invThet * (rHat + invThet * (WTZ.T @ v))
-
-    # We can then backtrack towards the feasible region, if necessary, to obtain
-    # alpha a positive scalar between 0 and 1 -> Eq (5.8)
-    mask = dHat != 0.0
-    if mask.any():
-        d = dHat[mask]
-        xc_m = xc_free[mask]
-
-        # Compute max feasible step — functional (no in-place)
-        pos = d > 0.0
-        step = nx.where(pos, (ub_free[mask] - xc_m) / d, (lb_free[mask] - xc_m) / d)
-
-        alpha_star = min(1.0, float(nx.min(step)))
-    else:
-        alpha_star = 1.0
-
-    # Eq (5.2) -> update free variables only (nx.set_item is JAX-safe)
-    xc = nx.set_item(xc, free_vars, xc_free + alpha_star * dHat)
-    return xc
+    Contrary to :func:`get_freev`, the variables stay on their device.
+    """
+    nx = get_backend(x_cp)
+    is_free, packed = nx.call(_free_kernel, x_cp, lb, ub)
+    is_any_free, is_any_active = nx.unpack(packed, (), ())
+    return is_free, bool(is_any_free), bool(is_any_active)

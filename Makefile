@@ -10,9 +10,6 @@ webbrowser.open("file://" + pathname2url(os.path.abspath(sys.argv[1])))
 endef
 export BROWSER_PYSCRIPT
 
-# need to deactivate jit so that coverage accounts for numba jitted code
-export NUMBA_DISABLE_JIT := 1
-
 define PRINT_HELP_PYSCRIPT
 import re, sys
 

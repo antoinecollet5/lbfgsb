@@ -62,6 +62,16 @@ class DcsrchState:
 # ---------------------------------------------------------------------------
 
 
+def _sign(x: float) -> float:
+    """Return -1.0, 0.0 or 1.0 (like ``numpy.sign``, never raises)."""
+    return float(x > 0.0) - float(x < 0.0)
+
+
+def _sqrt(x: float) -> float:
+    """Square root returning ``nan`` instead of raising for negative input."""
+    return math.sqrt(x) if x >= 0.0 else math.nan
+
+
 def _dcstep(
     stx: float,
     fx: float,
@@ -82,13 +92,13 @@ def _dcstep(
     -------
     (stx, fx, dx, sty, fy, dy, stp, brackt)
     """
-    sgnd = dp * (dx / abs(dx))
+    sgnd = _sign(dp) * _sign(dx)
 
     # Case 1: higher function value — bracket and interpolate.
     if fp > fx:
         theta = 3.0 * (fx - fp) / (stp - stx) + dx + dp
         s = max(abs(theta), abs(dx), abs(dp))
-        gamma = s * math.sqrt((theta / s) ** 2 - (dx / s) * (dp / s))
+        gamma = s * _sqrt((theta / s) ** 2 - (dx / s) * (dp / s))
         if stp < stx:
             gamma = -gamma
         p = (gamma - dx) + theta
@@ -96,7 +106,7 @@ def _dcstep(
         r = p / q
         stpc = stx + r * (stp - stx)
         stpq = stx + (dx / ((fx - fp) / (stp - stx) + dx)) / 2.0 * (stp - stx)
-        if abs(stpc - stx) < abs(stpq - stx):
+        if abs(stpc - stx) <= abs(stpq - stx):
             stpf = stpc
         else:
             stpf = stpc + (stpq - stpc) / 2.0
@@ -106,7 +116,7 @@ def _dcstep(
     elif sgnd < 0.0:
         theta = 3.0 * (fx - fp) / (stp - stx) + dx + dp
         s = max(abs(theta), abs(dx), abs(dp))
-        gamma = s * math.sqrt((theta / s) ** 2 - (dx / s) * (dp / s))
+        gamma = s * _sqrt((theta / s) ** 2 - (dx / s) * (dp / s))
         if stp > stx:
             gamma = -gamma
         p = (gamma - dp) + theta
@@ -136,16 +146,23 @@ def _dcstep(
             stpc = stpmin
         stpq = stp + (dp / (dp - dx)) * (stx - stp)
         if brackt:
+            # Bracketed: closer of cubic / secant step, then do not move more
+            # than 66% of the way towards sty.
             stpf = stpc if abs(stpc - stp) < abs(stpq - stp) else stpq
+            if stp > stx:
+                stpf = min(stp + 0.66 * (sty - stp), stpf)
+            else:
+                stpf = max(stp + 0.66 * (sty - stp), stpf)
         else:
             stpf = stpc if abs(stpc - stp) > abs(stpq - stp) else stpq
+            stpf = min(stpmax, max(stpmin, stpf))
 
     # Case 4: lower function, same sign, |dp| >= |dx|.
     else:
         if brackt:
             theta = 3.0 * (fp - fy) / (sty - stp) + dy + dp
             s = max(abs(theta), abs(dy), abs(dp))
-            gamma = s * math.sqrt(max(0.0, (theta / s) ** 2 - (dy / s) * (dp / s)))
+            gamma = s * _sqrt((theta / s) ** 2 - (dy / s) * (dp / s))
             if stp > sty:
                 gamma = -gamma
             p = (gamma - dp) + theta
@@ -165,9 +182,10 @@ def _dcstep(
             sty, fy, dy = stx, fx, dx
         stx, fx, dx = stp, fp, dp
 
-    # Clip and return proposed step.
-    stp = min(stpmax, max(stpmin, stpf))
-    return stx, fx, dx, sty, fy, dy, stp, brackt
+    # The new trial step is *not* clipped to [stpmin, stpmax] here: in the
+    # bracketing cases (1, 2 and 4) the interpolated step legitimately lies
+    # outside the extrapolation window. Clipping is done by the callers.
+    return stx, fx, dx, sty, fy, dy, stpf, brackt
 
 
 # ---------------------------------------------------------------------------
@@ -340,7 +358,15 @@ def dcsrch(
         state.stmin = stp + XTRAPL * (stp - state.stx)
         state.stmax = stp + XTRAPU * (stp - state.stx)
 
-    # Clip to user bounds.
+    # Force the step to be within the user bounds.
     stp = max(stpmin, min(stpmax, stp))
+
+    # If further progress is not possible, use the best point found so far.
+    if state.brackt and (
+        stp <= state.stmin
+        or stp >= state.stmax
+        or state.stmax - state.stmin <= xtol * state.stmax
+    ):
+        stp = state.stx
 
     return stp, f, g, "FG"

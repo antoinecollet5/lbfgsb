@@ -6,10 +6,12 @@ from typing import Callable, Optional, Tuple
 
 import numpy as np
 import pytest
-from lbfgsb.backend import get_backend
 from lbfgsb.base import get_bounds, is_any_inf
 from lbfgsb.dcsrch import DcsrchState, dcsrch
-from lbfgsb.linesearch import line_search, max_allowed_steplength
+from lbfgsb.linesearch import (
+    line_search,
+    max_allowed_steplength,
+)
 from lbfgsb.scalar_function import ScalarFunction
 from lbfgsb.types import NDArrayFloat
 
@@ -58,6 +60,16 @@ from lbfgsb.types import NDArrayFloat
             10,
             0.7,
         ),
+        # The smallest distance to the bounds must be kept
+        (
+            np.zeros(3),
+            np.array([1.0, 1.0, -2.0]),
+            np.array([-1.0, -1.0, -1.0]),
+            np.array([0.8, 3.0, 1.0]),
+            100.0,
+            10,
+            0.5,
+        ),
     ),
 )
 def test_max_allowed_steplength(
@@ -69,9 +81,8 @@ def test_max_allowed_steplength(
     n_iter: int,
     expected: float,
 ) -> None:
-    nx = get_backend(x) if x.size > 0 else get_backend(np.array([0.0]))
     np.testing.assert_allclose(
-        max_allowed_steplength(nx, x, d, lb, ub, max_steplength, n_iter), expected
+        max_allowed_steplength(x, d, lb, ub, max_steplength, n_iter), expected
     )
 
 
@@ -144,7 +155,6 @@ def standalone_linesearch(
     logger: Optional[logging.Logger] = None,
 ) -> Tuple[Optional[float], int, int, float, float, NDArrayFloat]:
     lb, ub = get_bounds(x0, bounds)
-    nx = get_backend(x0)
 
     sf = ScalarFunction(
         fun=fun,
@@ -165,7 +175,6 @@ def standalone_linesearch(
         ub=ub,
         is_boxed=not is_any_inf([lb, ub]),
         sf=sf,
-        nx=nx,
         above_iter=0,
         max_steplength_user=max_steplength_user,
         ftol=ftol,

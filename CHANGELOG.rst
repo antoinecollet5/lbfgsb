@@ -2,6 +2,66 @@
 Changelog
 ==============
 
+Unreleased
+----------
+
+The fixes listed below modify the iterates of the solver, and thus the number of
+iterations and of function evaluations.
+
+Added
+~~~~~
+
+* Support of CuPy, JAX, PyTorch and TensorFlow arrays in addition to NumPy, on CPU and GPU. As in
+  POT, the library is inferred from the type of ``x0``. Vectors with the size of the
+  problem stay on the device. See ``lbfgsb.backend``, and ``register_backend`` to
+  support other libraries.
+* Data-parallel computation of the generalized Cauchy point, which does not examine the
+  breakpoints one after the other. It is exact, contrary to the approximation proposed
+  by Fei et al. (2014) for GPUs, which is available with ``cauchy_method="approx"``.
+* ``dev/benchmark_backends.py``: script comparing the speed of SciPy and of the array
+  libraries, which gives a table for the README.
+* ``bounds`` can be an instance of ``scipy.optimize.Bounds``, as documented.
+* ``lbfgsb.dcsrch``: pure Python Moré-Thuente line search, replacing the private
+  functions of SciPy. It is tested against the implementation of SciPy.
+
+Changed
+~~~~~~~
+
+* The minimizer of the subspace problem is projected onto the bounds, as proposed by
+  Morales and Nocedal (2011) and as done in SciPy, instead of being truncated at the
+  first bound. It reduces the number of iterations when several bounds are active.
+* When the line search converges, the converged step is used even if a previous one had
+  a lower objective value, so that no additional evaluation is required.
+* If a factorization fails because of rounding errors, the memory of the solver is
+  refreshed instead of raising an exception.
+* The products between correction pairs are updated instead of being recomputed.
+* ``D``, ``L`` and ``W`` are read-only properties of ``LBFGSB_MATRICES``.
+* ``isave`` and ``dsave`` are ignored by ``line_search``.
+* Numba is no longer used. The vectorized implementation has a similar speed, without
+  compilation, and there is a single implementation to maintain. ``is_use_numba_jit`` is
+  deprecated and ignored by ``minimize_lbfgsb``, and is removed from the internal
+  functions, as well as the ``*_numba`` functions.
+* The notebooks are now `marimo <https://marimo.io>`_ notebooks, stored as Python files.
+  Jupyter is no longer needed, including to build the documentation.
+* ``packaging`` is no longer a dependency, and the required version of NumPy is now the
+  one which is really needed (1.21).
+
+Fixed
+~~~~~
+
+* Generalized Cauchy point with ``is_use_numba_jit=False``: the second breakpoint was skipped, and the
+  result was often wrong when more than one bound was reached.
+* Generalized Cauchy point with ``is_use_numba_jit=True``: once all bounded variables had reached their
+  bounds, the variables without bound were not moved.
+* Variables reaching a bound could be considered as free because of rounding errors, and
+  the objective function could be evaluated slightly outside of the bounds.
+* The last iteration was not counted in ``nit`` when the solver stopped because of
+  ``ftol`` or ``ftarget``. In that case, the message is also no longer replaced if
+  ``maxiter`` or ``maxfun`` is reached at the same time.
+* ``lbfgsb.benchmarks.ackley_grad`` was not the gradient of ``ackley``.
+* With ``update_fun_def``, the past gradients modified by the user were not used to
+  update the approximation of the Hessian, except for the most recent one.
+
 1.1.1 (2026-12-28)
 ------------------
 
@@ -59,7 +119,7 @@ Fixed
 1.0.0 (2025-12-31)
 ------------------
 
-This is the first stable release with a non negligeable number of new features and
+This is the first stable release with a non negligible number of new features and
 performance improvement:
 
 * Checkpointing (start and stop mechanisms)

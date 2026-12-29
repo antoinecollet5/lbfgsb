@@ -11,7 +11,6 @@ import pytest
 from lbfgsb.bfgsmats import (
     LBFGSB_MATRICES,
     bmv,
-    bmv_numba,
     is_update_X_and_G,
     make_X_and_G_respect_strong_wolfe,
     update_X_and_G,
@@ -44,7 +43,7 @@ def test_matrices(n: int, exception) -> None:
             np.array([0.0, 0.0]),
             np.array([1.0, 1.0]),
             np.array([0.0, 0.0]),
-            np.False_,
+            False,
         ),
     ),
 )
@@ -79,11 +78,7 @@ def test_update_X_and_G(
     maxcor: int,
     expected: bool,
 ) -> None:
-    for is_use_numba_jit in [False, True]:
-        assert (
-            update_X_and_G(xk, gk, X, G, maxcor, is_use_numba_jit=is_use_numba_jit)
-            is expected
-        )
+    assert update_X_and_G(xk, gk, X, G, maxcor) is expected
 
 
 @pytest.mark.parametrize(
@@ -125,13 +120,13 @@ def random_triangular(
 
 
 @pytest.mark.parametrize("n", [1, 2, 5, 10, 20, 40])
-def test_bmv_matches_scipy(n: int) -> None:
-    """Test that both bmv and the numba version return the same results."""
+def test_bmv(n: int) -> None:
+    """Compare with the solution of the dense system."""
     L, U = random_triangular(n, seed=n)
-    v: NDArrayFloat = np.random.randn(n)
+    v: NDArrayFloat = np.random.default_rng(n).standard_normal(n)
 
-    ref: NDArrayFloat = bmv((L, U), v)
-    out: NDArrayFloat = bmv_numba(L, U, v)
+    ref: NDArrayFloat = np.linalg.solve(U, np.linalg.solve(L, v))
+    out: NDArrayFloat = bmv((L, U), v)
 
     np.testing.assert_allclose(
         out,

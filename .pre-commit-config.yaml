@@ -66,10 +66,16 @@ repos:
     name: ruff format
     entry: ruff format
     language: python
-    types_or: [ python, pyi, jupyter ]
+    types_or: [ python, pyi ]
 
   - id: ty
     name: ty check
     entry: ty check .
     language: system
     types: [python]
+
+  - id: marimo
+    name: marimo check
+    entry: marimo check --strict
+    language: system
+    files: ^(notebooks/.*|dev/lbfgsb_dev)\.py$

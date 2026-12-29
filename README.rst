@@ -12,8 +12,8 @@ known as Algorithm 778 and originally written in Fortran [2,3] (last update in 2
 
 The original Fortran code can be found here: https://dl.acm.org/doi/10.1145/279232.279236
 
-It is a complete Python reimplementation, relying on NumPy, SciPy utilities,
-and optional Numba acceleration for performance-critical parts.
+It is a complete Python reimplementation, relying on NumPy and SciPy
+utilities, which also runs on GPU with CuPy, JAX, PyTorch or TensorFlow.
 
 **The complete and up to date documentation can be found here**: https://lbfgsb.readthedocs.io.
 
@@ -42,8 +42,7 @@ In this context, the objectives of this package are:
   **BSD 3-Clause License**.
 - Keep the number of objective-function and gradient evaluations competitive
   with the reference implementation.
-- Maintain reasonable memory usage and runtime through NumPy vectorization and
-  optional Numba acceleration.
+- Maintain reasonable memory usage and runtime through vectorization.
 - Add practical stopping criteria.
 - Support checkpointing and solver restarts.
 - Support on-the-fly updates of the stored gradient sequence, useful for
@@ -152,13 +151,13 @@ The optimal solution can be found following:
     message: CONVERGENCE: REL_REDUCTION_OF_F_<=_FTOL
     success: True
     status: 0
-    fun: 5.834035724922196e-07
-    x: [ 9.994e-01  9.989e-01]
-    nit: 16
-    jac: [-2.171e-02  1.030e-02]
-    nfev: 19
-    njev: 19
+    fun: 4.591223591462814e-09
+    x: [ 1.000e+00  9.999e-01]
+    nit: 18
     hess_inv: <2x2 LbfgsInvHessProduct with dtype=float64>
+    jac: [ 1.789e-03 -9.432e-04]
+    nfev: 21
+    njev: 21
 
 Note that unlike `minimize` from scipy, `minimize_lbfgsb` does not accept `args` nor `kwargs`. Hence you will have to define
 wrappers if needed.
@@ -191,55 +190,75 @@ than the SciPy reference implementation. The latter is written in low-level lang
 (`originally Fortran 77 and, since SciPy v1.15.0, ported to C <https://docs.scipy.org/doc/scipy/release/1.15.0-notes.html#scipy-optimize-improvements>`_)) and therefore benefits
 from decades of compiler and library-level optimizations.
 
-In practice, this performance gap is negligible for small- to medium-scale problems,
-or when the overall runtime is dominated by evaluations of the objective function and
-its gradient rather than by the optimization routine itself.
+Depending on the problem, an iteration takes between 0.8 and 1.5 times the one of
+`Scipy <https://docs.scipy.org/doc/scipy/reference/optimize.minimize-lbfgsb.html>`_ for
+100,000 variables and more. For smaller problems, the overhead of Python dominates: the
+ratio is higher, but an iteration takes less than a millisecond for 1,000 variables. This
+is negligible as soon as the overall runtime is dominated by the evaluations of the
+objective function and its gradient.
 
-To mitigate the overhead of Python in performance-critical sections, we provide a
-Numba JIT-compiled implementation of the most expensive components of the algorithm.
-This approach significantly reduces Python overhead and brings performance close to
-that of `Scipy <https://docs.scipy.org/doc/scipy/reference/optimize.minimize-lbfgsb.html>`_
-for large-scale problems (2 fold speed up for 1M parameters), while still preserving the additional flexibility and features offered
-by our implementation. The only overhead introduced is a one-time LLVM compilation
-during the first call; subsequent calls benefit from Numba’s caching mechanism.
+To compare SciPy with each array library on your computer, and to get a table with its
+characteristics and the versions of the libraries:
 
-Numba acceleration is enabled by default and can be disabled via the boolean
-parameter `is_use_numba_jit`. If this option is set to True but Numba is not available,
-a warning is issued and the code automatically falls back to the non-JIT implementation.
+.. code-block:: bash
+
+    python dev/benchmark_backends.py > table.rst
+
+=======================
+🧮 Array backends (GPU)
+=======================
+
+``minimize_lbfgsb`` works with `NumPy <https://numpy.org>`_, `CuPy <https://cupy.dev>`_,
+`JAX <https://docs.jax.dev>`_, `PyTorch <https://pytorch.org>`_ and
+`TensorFlow <https://www.tensorflow.org>`_ arrays. There is nothing to configure: the library is
+inferred from the type of ``x0``, and the computations are performed on its device. The
+objective function and its gradient receive and return arrays of the same type.
 
 .. code-block:: python
 
-   res = minimize_lbfgsb(
-     x0=x0,
-     fun=rosenbrock,
-     jac=rosenbrock_grad,
-     bounds=bounds,
-     ftol=1e-5,
-     gtol=1e-5,
-     is_use_numba_jit=False
-   )
+    import torch
+    from lbfgsb import minimize_lbfgsb
 
-Note that numba comes as an optional dependency and should be installed in one of the following ways:
+    def objective(x: torch.Tensor):
+        x = x.requires_grad_()
+        f = (100.0 * (x[1:] - x[:-1] ** 2) ** 2 + (1.0 - x[:-1]) ** 2).sum()
+        (grad,) = torch.autograd.grad(f, x)
+        return f, grad
 
-.. code-block::
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    x0 = torch.full((100_000,), 1.5, dtype=torch.float64, device=device)
+    res = minimize_lbfgsb(x0=x0, fun=objective, jac=True)
+    print(res.x)  # tensor on the same device
 
-    pip install lbfgsb[numba]
+.. code-block:: python
 
-.. code-block::
+    import jax
+    import jax.numpy as jnp
 
-    pip install lbfgsb numba
+    jax.config.update("jax_enable_x64", True)  # double precision is recommended
 
-Or alternatively using conda
+    @jax.jit
+    @jax.value_and_grad
+    def objective(x):
+        return (100.0 * (x[1:] - x[:-1] ** 2) ** 2 + (1.0 - x[:-1]) ** 2).sum()
 
-.. code-block::
+    res = minimize_lbfgsb(x0=jnp.full(100_000, 1.5), fun=objective, jac=True)
 
-    conda install lbfgsb[numba]
+The algorithm is adapted to GPUs:
 
-.. code-block::
+- vectors with the size of the problem never leave the device, while the matrices of size
+  ``2 * maxcor``, too small for a GPU, are factorized on the CPU;
+- the generalized Cauchy point is computed with sorts and prefix sums rather than with a
+  loop over the variables. ``cauchy_method="approx"`` gives the cheaper approximation of
+  `Fei et al. (2014) <https://doi.org/10.1016/j.cag.2014.01.002>`_;
+- all array shapes are static, and the number of transfers between the device and the
+  host is around 12 per iteration, whatever the size of the problem.
 
-    conda install lbfgsb numba
+A GPU is only interesting for large problems: for less than a few tens of thousands of
+variables, NumPy is usually faster. Single precision is supported, except with
+NumPy, but is less accurate.
 
-If numba is not found in your environement, a RunTime warning will be raised.
+Other libraries can be supported with ``lbfgsb.backend.register_backend``.
 
 ===================
 🛠️ Unique features
@@ -277,13 +296,13 @@ It yields
     message: STOP: TOTAL NO. of f AND g EVALUATIONS EXCEEDS LIMIT
     success: True
     status: 1
-    fun: 0.8619211711864526
-    x: [ 6.370e-01  4.913e-01]
+    fun: 2.233512963961484
+    x: [ 5.682e-01  4.659e-01]
     nit: 1
-    jac: [-2.250e+01  1.709e+01]
+    hess_inv: <2x2 LbfgsInvHessProduct with dtype=float64>
+    jac: [-3.338e+01  2.862e+01]
     nfev: 3
     njev: 3
-    hess_inv: <2x2 LbfgsInvHessProduct with dtype=float64>
 
 Resuming the minimization from the previous parameters state (`x0=res_3_fun.x`):
 
@@ -306,19 +325,19 @@ gives
     message: CONVERGENCE: REL_REDUCTION_OF_F_<=_FTOL
     success: True
     status: 0
-    fun: 1.349454245280619e-10
+    fun: 2.005795473732125e-09
     x: [ 1.000e+00  1.000e+00]
-    nit: 14
-    jac: [ 1.030e-04 -6.267e-05]
-    nfev: 21
-    njev: 21
+    nit: 17
     hess_inv: <2x2 LbfgsInvHessProduct with dtype=float64>
+    jac: [ 1.523e-03 -7.833e-04]
+    nfev: 23
+    njev: 23
 
-One can see that the total number of calls to the objective function and to its gradient is higher (`3+21 = 24` vs `19` originally).
+One can see that the total number of calls to the objective function and to its gradient is higher (`3+23 = 26` vs `21` originally).
 In addition, one needs to compute it manually because it looses track of the state when restarting `L-BFGS-B`.
 Also one sees that the final result is different.
 
-With the checkpointing, it is possible to restore the last state in a straighforward manner and obtain strictly the same results:
+With the checkpointing, it is possible to restore the last state in a straightforward manner and obtain strictly the same results:
 
 .. code-block:: python
 
@@ -341,13 +360,13 @@ yields
     message: CONVERGENCE: REL_REDUCTION_OF_F_<=_FTOL
     success: True
     status: 0
-    fun: 5.834035724922196e-07
-    x: [ 9.994e-01  9.989e-01]
-    nit: 16
-    jac: [-2.171e-02  1.030e-02]
-    nfev: 19
-    njev: 19
+    fun: 4.591223591462814e-09
+    x: [ 1.000e+00  9.999e-01]
+    nit: 18
     hess_inv: <2x2 LbfgsInvHessProduct with dtype=float64>
+    jac: [ 1.789e-03 -9.432e-04]
+    nfev: 21
+    njev: 21
 
 Note that this time, we keep track of `nfev` and `njev`. In addition, the results is strictly the same as minimizing the function in
 a single run. This can be pretty useful if computing the objective function and its gradient is expensive but one
@@ -398,13 +417,13 @@ yields
     message: STOP: USER CALLBACK
     success: True
     status: 2
-    fun: 0.08537354414890966
-    x: [ 7.354e-01  5.284e-01]
+    fun: 0.1084864384794479
+    x: [ 7.025e-01  4.794e-01]
     nit: 8
-    jac: [ 3.115e+00 -2.478e+00]
+    hess_inv: <2x2 LbfgsInvHessProduct with dtype=float64>
+    jac: [ 3.379e+00 -2.828e+00]
     nfev: 10
     njev: 10
-    hess_inv: <2x2 LbfgsInvHessProduct with dtype=float64>
 
 ✨ Cost function update
 ------------------------
@@ -517,7 +536,7 @@ ACM Transactions on Mathematical Software, 38, 1.
 
 .. |Downloads| image:: https://static.pepy.tech/badge/lbfgsb
     :target: https://pepy.tech/project/lbfgsb
-    :alt: Downoads
+    :alt: Downloads
 
 .. |Build Status| image:: https://github.com/antoinecollet5/lbfgsb/actions/workflows/main.yml/badge.svg
     :target: https://github.com/antoinecollet5/lbfgsb/actions/workflows/main.yml

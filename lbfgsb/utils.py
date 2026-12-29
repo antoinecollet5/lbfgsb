@@ -5,13 +5,13 @@
 
 from __future__ import annotations
 
-from typing import Optional, overload
+from typing import Any
 
 import numpy as np  # real numpy — LbfgsInvHessProduct.matvec always returns numpy
 from scipy.optimize import LbfgsInvHessProduct
 
-from lbfgsb.backend import Backend, get_backend
-from lbfgsb.types import AnyArray, NDArrayFloat
+from lbfgsb.base import projgr
+from lbfgsb.types import Array, NDArrayFloat
 
 
 def extract_hess_inv_diag(hess_inv: LbfgsInvHessProduct) -> NDArrayFloat:
@@ -44,32 +44,8 @@ def extract_hess_inv_diag(hess_inv: LbfgsInvHessProduct) -> NDArrayFloat:
     return hess_inv_diag
 
 
-@overload
 def get_grad_projection_inf_norm(
-    x: NDArrayFloat,
-    grad: NDArrayFloat,
-    lbounds: NDArrayFloat,
-    ubounds: NDArrayFloat,
-    nx: None = ...,
-) -> float: ...
-
-
-@overload
-def get_grad_projection_inf_norm(
-    x: AnyArray,
-    grad: AnyArray,
-    lbounds: AnyArray,
-    ubounds: AnyArray,
-    nx: Backend,
-) -> float: ...
-
-
-def get_grad_projection_inf_norm(
-    x,
-    grad,
-    lbounds,
-    ubounds,
-    nx: Optional[Backend] = None,
+    x: Array, grad: Array, lbounds: Array, ubounds: Any
 ) -> float:
     """Return the infinity norm of the projected gradient.
 
@@ -77,27 +53,22 @@ def get_grad_projection_inf_norm(
     ``[lbounds, ubounds]``.  This is the standard convergence criterion
     used by L-BFGS-B.
 
-    Works with any backend (NumPy, CuPy, JAX) — the backend is inferred
-    from ``x`` when ``nx`` is not supplied.
+    Works with any backend (NumPy, CuPy, JAX, PyTorch), inferred from ``x``.
 
     Parameters
     ----------
-    x : AnyArray
+    x : Array
         Current parameter vector.
-    grad : AnyArray
+    grad : Array
         Gradient at ``x``.
-    lbounds : AnyArray
+    lbounds : Array
         Lower bounds (same shape as ``x``).
-    ubounds : AnyArray
+    ubounds : Array
         Upper bounds (same shape as ``x``).
-    nx : Backend, optional
-        Backend to use.  Inferred from ``x`` when ``None``.
 
     Returns
     -------
     float
         ``max |x - clip(x - grad, lbounds, ubounds)|``.
     """
-    if nx is None:
-        nx = get_backend(x)
-    return float(nx.max(nx.abs(x - nx.clip(x - grad, lbounds, ubounds))))
+    return projgr(x, grad, lbounds, ubounds)

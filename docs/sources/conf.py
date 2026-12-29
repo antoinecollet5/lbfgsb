@@ -18,12 +18,21 @@
 # absolute, like shown here.
 
 import datetime
+import importlib.util
 
 # FIX: https://github.com/mgaitan/sphinxcontrib-mermaid/issues/72
 import os
+import subprocess
 import sys
+from pathlib import Path
 
 import lbfgsb
+from sphinx.errors import ExtensionError
+from sphinx.util import logging
+
+logger = logging.getLogger(__name__)
+
+NOTEBOOKS = Path(__file__).resolve().parents[2] / "notebooks"
 
 package_path = os.path.abspath("..")
 sys.path.insert(0, package_path)
@@ -35,8 +44,27 @@ def skip(app, what, name, obj, skip, options):
     return skip
 
 
+def export_notebooks(app):
+    """Execute the marimo notebooks, and export them next to the HTML documentation."""
+    if app.builder.format != "html":
+        return
+    if importlib.util.find_spec("marimo") is None:
+        logger.warning("marimo is not installed: the notebooks are not included.")
+        return
+    output = Path(app.outdir) / "_marimo"
+    output.mkdir(parents=True, exist_ok=True)
+    for name in ("tutorials", "benchmarks"):
+        logger.info(f"exporting the notebook {name}...")
+        command = [sys.executable, "-m", "marimo", "export", "html", "--force"]
+        command += [str(NOTEBOOKS / f"{name}.py"), "-o", str(output / f"{name}.html")]
+        res = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if res.returncode != 0:
+            raise ExtensionError(f"{name} failed:\n{res.stdout.decode()}")
+
+
 def setup(app):
     app.connect("autodoc-skip-member", skip)
+    app.connect("builder-inited", export_notebooks)
 
 
 # -- General configuration ------------------------------------------------
@@ -61,13 +89,6 @@ extensions = [
     "sphinx.ext.intersphinx",  # Link to other projects’ documentation
     "sphinx.ext.autosectionlabel",  # Allow reference sections using its title
     "sphinx.ext.mathjax",
-    "nbsphinx",  # provides a source parser for *.ipynb files.
-    # allows you to include Jupyter notebooks that sit outside your sphinx
-    # source directory in your documentation.
-    "nbsphinx_link",
-    # enables running code embedded in Sphinx documentation and embedding
-    # output of that code into the resulting document
-    "jupyter_sphinx",
 ]
 
 # -----------------------------------------------------------------------------
@@ -112,7 +133,7 @@ intersphinx_mapping = {
 # The suffix(es) of source filenames.
 # You can specify multiple suffix as a list of string:
 # source_suffix = ['.rst', '.md']
-source_suffix = [".rst", ".ipynb"]
+source_suffix = [".rst"]
 
 
 # The encoding of source files.
