@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2025 Antoine COLLET
+# Copyright (c) 2024-2026 Antoine COLLET
 
 """Test the benchmark functions and their gradients."""
 
@@ -75,3 +75,31 @@ def test_multidim_rosenbrock() -> None:
         atol=1e-5,
         rtol=1e-5,
     )
+
+
+@pytest.mark.parametrize("n", (2, 5))
+@pytest.mark.parametrize(
+    "function,gradient",
+    (
+        (ackley, ackley_grad),
+        (griewank, griewank_grad),
+        (quartic, quartic_grad),
+        (rastrigin, rastrigin_grad),
+        (rosenbrock, rosenbrock_grad),
+        (sphere, sphere_grad),
+        (styblinski_tang, styblinski_tang_grad),
+    ),
+)
+def test_gradient_at_random_points(
+    function: Callable, gradient: Callable, n: int
+) -> None:
+    """Periodic terms have no influence for integers, contrary to the previous test."""
+    rng = np.random.default_rng(0)
+    for _ in range(5):
+        x = rng.uniform(-2.0, 2.0, n)
+        expected = np.asarray(nd.Gradient(function, step=1e-5)(x))
+        np.testing.assert_allclose(gradient(x), expected, atol=1e-5, rtol=1e-5)
+
+
+def test_ackley_grad_at_minimum() -> None:
+    np.testing.assert_array_equal(ackley_grad(np.zeros(3)), 0.0)

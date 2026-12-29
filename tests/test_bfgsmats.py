@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2025 Antoine COLLET
+# Copyright (c) 2024-2026 Antoine COLLET
 
 import logging
 from collections import deque
@@ -11,7 +11,6 @@ import pytest
 from lbfgsb.bfgsmats import (
     LBFGSB_MATRICES,
     bmv,
-    bmv_numba,
     is_update_X_and_G,
     make_X_and_G_respect_strong_wolfe,
     update_X_and_G,
@@ -44,7 +43,7 @@ def test_matrices(n: int, exception) -> None:
             np.array([0.0, 0.0]),
             np.array([1.0, 1.0]),
             np.array([0.0, 0.0]),
-            np.False_,
+            False,
         ),
     ),
 )
@@ -79,11 +78,7 @@ def test_update_X_and_G(
     maxcor: int,
     expected: bool,
 ) -> None:
-    for is_use_numba_jit in [False, True]:
-        assert (
-            update_X_and_G(xk, gk, X, G, maxcor, is_use_numba_jit=is_use_numba_jit)
-            is expected
-        )
+    assert update_X_and_G(xk, gk, X, G, maxcor) is expected
 
 
 @pytest.mark.parametrize(
@@ -125,17 +120,14 @@ def random_triangular(
 
 
 @pytest.mark.parametrize("n", [1, 2, 5, 10, 20, 40])
-def test_bmv_matches_scipy(n: int) -> None:
-    """Test that both bmv and the numba version return the same results."""
+def test_bmv(n: int) -> None:
+    """The product must be the solution of L @ U @ x = v."""
     L, U = random_triangular(n, seed=n)
-    v: NDArrayFloat = np.random.randn(n)
+    v: NDArrayFloat = np.random.default_rng(n).standard_normal(n)
+    out: NDArrayFloat = bmv((L, U), v)
 
-    ref: NDArrayFloat = bmv((L, U), v)
-    out: NDArrayFloat = bmv_numba(L, U, v)
-
-    np.testing.assert_allclose(
-        out,
-        ref,
-        rtol=1e-12,
-        atol=1e-12,
-    )
+    # The matrices are ill-conditioned: the error on x depends on the version of LAPACK
+    # and on the processor, but the residuals are always of the order of the rounding
+    # errors made when computing them.
+    scale = np.abs(L) @ (np.abs(U) @ np.abs(out)) + np.abs(v)
+    assert (np.abs(L @ (U @ out) - v) <= 1e-14 * n * scale).all()

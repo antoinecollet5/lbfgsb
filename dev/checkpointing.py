@@ -35,7 +35,6 @@ res_checkpoint = minimize_lbfgsb(
     ftol=1e-5,
     gtol=1e-5,
     maxfun=maxfun,
-    is_use_numba_jit=False,
 )
 print(res_checkpoint, "\n")
 
@@ -51,7 +50,6 @@ for i in range(10):
         gtol=1e-5,
         maxfun=maxfun,
         checkpoint=res_checkpoint,
-        is_use_numba_jit=False,
     )
 
     print(res_checkpoint, "\n")

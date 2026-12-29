@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2025 Antoine COLLET
+# Copyright (c) 2024-2026 Antoine COLLET
 
 """
 Base functions used by the L-BFGS-B routine.
@@ -22,31 +22,39 @@ Functions
 """
 
 import logging
-from typing import Optional, Sequence, Tuple
+from typing import Any, Optional, Sequence, Tuple
 
 import numpy as np
-from numpy.typing import ArrayLike
+from scipy.optimize import Bounds
 
-from lbfgsb.types import NDArrayFloat
+from lbfgsb.backend import Backend, get_backend, to_host
+from lbfgsb.types import Array
 
 
-def get_bounds(
-    x0: NDArrayFloat, bounds: Optional[ArrayLike]
-) -> Tuple[NDArrayFloat, NDArrayFloat]:
+def _count_violations_kernel(nx: Backend, x: Array, lb: Array, ub: Array) -> Any:
+    """Return the number of values of x lower than lb and greater than ub."""
+    return nx.pack(
+        x, nx.sum(nx.astype_like(x < lb, x)), nx.sum(nx.astype_like(x > ub, x))
+    )
+
+
+def get_bounds(x0: Array, bounds: Any) -> Tuple[Any, Any]:
     """
     Return the lower and upper bounds arrays.
 
     Parameters
     ----------
-    x0 : NDArrayFloat
+    x0 : Array
         Vector of unknowns to optimize.
-    bounds : Optional[ArrayLike]
-        Array like with shape (n, 2), n being the number of parameters to optimize.
+    bounds : Any
+        Array like with shape (n, 2), n being the number of parameters to optimize, or
+        an instance of :class:`scipy.optimize.Bounds`. None or nan means no bound.
 
     Returns
     -------
-    Tuple[NDArrayFloat, NDArrayFloat]
-        1-D arrays with lower and upper bounds respectively.
+    Tuple[Array, Array]
+        1-D arrays with lower and upper bounds respectively. They have the type and are
+        on the device of `x0`.
 
     Raises
     ------
@@ -57,33 +65,45 @@ def get_bounds(
         If there are some values in x0 that violate the bounds.
 
     """
-    n = x0.shape[0]
+    n: int = x0.shape[0]
     if n == 0:
         raise ValueError("x0 cannot be an empty vector!")
+    nx = get_backend(x0)
     if bounds is None:
-        return np.repeat(-np.inf, n), np.repeat(np.inf, n)
+        inf = nx.zeros_like(x0) + np.inf
+        return -inf, inf
 
-    # make sure than None are converted to nan
-    _bounds = np.asarray(bounds, dtype=np.float64)
+    if isinstance(bounds, Bounds):
+        _bounds = np.stack(
+            [
+                np.broadcast_to(np.asarray(b, float), (n,))
+                for b in (bounds.lb, bounds.ub)
+            ],
+            axis=1,
+        )
+    else:
+        # make sure than None are converted to nan
+        _bounds = to_host(bounds)
     if np.shape(_bounds) != (n, 2):
         raise ValueError(
             f"Bounds have shape ({np.shape(_bounds)}), while shape "
             f"({n}, 2) is expected!"
         )
 
-    lb, ub = _bounds.T
-    # replace nan by inf
-    lb[np.isnan(lb)] = -np.inf
-    ub[np.isnan(ub)] = np.inf
+    # replace nan by inf. This makes a copy, the input is not modified
+    lb = np.where(np.isnan(_bounds[:, 0]), -np.inf, _bounds[:, 0])
+    ub = np.where(np.isnan(_bounds[:, 1]), np.inf, _bounds[:, 1])
 
     # check bounds
     if (lb > ub).any():
         raise ValueError("One of the lower bounds is greater than an upper bound.")
 
-    if (x0 < lb).any() or (x0 > ub).any():
+    lb, ub = nx.from_numpy(lb, x0), nx.from_numpy(ub, x0)
+    n_lower, n_upper = nx.unpack(nx.call(_count_violations_kernel, x0, lb, ub), (), ())
+    if n_lower or n_upper:
         raise ValueError(
-            f"There are {np.count_nonzero(x0 < lb)} values violating the lower bounds"
-            f" and {np.count_nonzero(x0 > ub)} values violating the upper bounds!"
+            f"There are {int(n_lower)} values violating the lower bounds"
+            f" and {int(n_upper)} values violating the upper bounds!"
         )
 
     # initial vector must lie within the bounds. Otherwise ScalarFunction and
@@ -91,13 +111,13 @@ def get_bounds(
     return lb, ub
 
 
-def is_any_inf(arrs: Sequence[NDArrayFloat]) -> bool:
+def is_any_inf(arrs: Sequence[Any]) -> bool:
     """
     Return whether any of the values in the given arrays is inf.
 
     Parameters
     ----------
-    arrs : Sequence[NDArrayFloat]
+    arrs : Sequence[Array]
         Sequence of arrays.
 
     Returns
@@ -105,46 +125,48 @@ def is_any_inf(arrs: Sequence[NDArrayFloat]) -> bool:
     bool
 
     """
-    return any([np.isinf(arr).any() for arr in arrs])
+    return any(bool(get_backend(a).any(abs(a) == np.inf)) for a in arrs)
 
 
-def clip2bounds(x0: NDArrayFloat, lb: NDArrayFloat, ub: NDArrayFloat) -> NDArrayFloat:
+def clip2bounds(x0: Array, lb: Array, ub: Array) -> Any:
     """
     Impose the bounds to x0.
 
     Parameters
     ----------
-    x0 : NDArrayFloat
+    x0 : Array
         Adjusted variables. May be a 1D vector of size :math:`N_{n}`,
         or a 2D array of shape (:math:`N_{n}`, :math:`N_{e}`)
         with :math:`N_{n}` the number of adjusted variables and
         :math:`N_{e}` the number of columns (members in the ensemble).
-    lb : NDArrayFloat
+    lb : Array
         Lower bounds (1D vector).
-    ub : NDArrayFloat
+    ub : Array
         Upper bounds (1D vector).
 
     Returns
     -------
-    NDArrayFloat
-        Bounded adjusted variables.
+    Array
+        Bounded adjusted variables, as a new array of floats.
     """
-    if x0.dtype != np.float64:
-        return np.clip(x0.T.astype(np.float64, copy=True), lb, ub).T
-    return np.clip(x0.T, lb, ub).T
+    nx = get_backend(x0)
+    x0 = nx.as_float_vector(x0)
+    if len(x0.shape) > 1:
+        lb, ub = lb[:, None], ub[:, None]
+    return nx.clip(x0, lb, ub)
 
 
-def count_var_at_bounds(x: NDArrayFloat, lb: NDArrayFloat, ub: NDArrayFloat) -> int:
+def count_var_at_bounds(x: Array, lb: Array, ub: Array) -> int:
     """
     Count the number of variables exactly at the bounds.
 
     Parameters
     ----------
-    x : NDArrayFloat
+    x : Array
         Adjusted variables as a 1D vector of size :math:`N_{n}`.
-    lb : NDArrayFloat
+    lb : Array
         Lower bounds.
-    ub : NDArrayFloat
+    ub : Array
         Upper bounds.
 
     Returns
@@ -152,7 +174,7 @@ def count_var_at_bounds(x: NDArrayFloat, lb: NDArrayFloat, ub: NDArrayFloat) -> 
     int
         Number of variables exactly at the bounds.
     """
-    return int(np.count_nonzero(np.logical_or(x >= ub, x <= lb)))
+    return int(get_backend(x).flatnonzero((x >= ub) | (x <= lb)).shape[0])
 
 
 def display_start(
@@ -195,32 +217,33 @@ def display_start(
     logger.info(f"At X0, {nvar_at_b} variables are exactly at the bounds")
 
 
-def projgr(
-    x: NDArrayFloat,
-    grad: NDArrayFloat,
-    lb: NDArrayFloat,
-    ub: NDArrayFloat,
-) -> float:
+def _projgr_kernel(nx: Backend, x: Array, grad: Array, lb: Array, ub: Array) -> Any:
+    """Return the infinity norm of the projected gradient."""
+    return nx.max(nx.abs(nx.clip(x - grad, lb, ub) - x))
+
+
+def projgr(x: Array, grad: Array, lb: Array, ub: Array) -> float:
     """
     Computes the infinity norm of the projected gradient.
 
     Parameters
     ----------
-    x : NDArrayFloat
+    x : Array
         Parameters vector with size n.
-    g : NDArrayFloat
+    g : Array
         Gradient of the cost function with respect to x.
-    lb : NDArrayFloat
+    lb : Array
         Lower bounds vector with size n.
-    ub : NDArrayFloat
+    ub : Array
         Upper bounds vector with size n.
 
     Returns
     -------
-    NDArrayFloat
+    float
         Infinity norm of the projected gradient
     """
-    return np.max(np.abs(np.clip(x - grad, lb, ub) - x))
+    nx = get_backend(x)
+    return float(nx.call(_projgr_kernel, x, grad, lb, ub))
 
 
 def display_iter(
@@ -258,10 +281,10 @@ def display_iter(
 def display_results(
     n_iterations: int,
     max_iter,
-    x: NDArrayFloat,
-    grad: NDArrayFloat,
-    lb: NDArrayFloat,
-    ub: NDArrayFloat,
+    x: Array,
+    grad: Array,
+    lb: Array,
+    ub: Array,
     f0: float,
     gtol: float,
     is_final_display: bool,
@@ -277,16 +300,16 @@ def display_results(
         Current number of iterations.
     max_iter : _type_
         Maximum number of iterations allowed.
-    x : NDArrayFloat
+    x : Array
         Adjusted parameters vectors. Array of real elements of size (n,),
         where ``n`` is the number of independent variables.
-    grad : NDArrayFloat
+    grad : Array
         Gradient of the cost function with respect to `x`.
-    lb : NDArrayFloat
+    lb : Array
         Lower bound vector.
-    ub : NDArrayFloat
+    ub : Array
         Upper bound vector.
-    f0 : NDArrayFloat
+    f0 : float
         Last objective function value.
     gtol : float
         Relative tolerance on gradient.
@@ -312,12 +335,13 @@ def display_results(
         pass
     elif iprint < 99 and n_iterations % iprint != 0:
         return False
+    nx = get_backend(x)
     logger.info(
         f"Iteration #{n_iterations:d} "
         f"(max: {max_iter:d}): "
-        f"||x||={np.linalg.norm(x, np.inf):.3e}, "
+        f"||x||={float(nx.max(nx.abs(x))):.3e}, "
         f"f(x)={f0:.3e}, "
-        f"||jac(x)||={np.linalg.norm(grad, np.inf):.3e}, "
+        f"||jac(x)||={float(nx.max(nx.abs(grad))):.3e}, "
         f"cdt_arret={projgr(x, grad, lb, ub):.3e} "
         f"(eps={gtol:.3e})"
     )

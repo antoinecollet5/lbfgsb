@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2025 Antoine COLLET
+# Copyright (c) 2024-2026 Antoine COLLET
 
 """
 This code is a python port of the famous implementation of Limited-memory
@@ -37,21 +37,19 @@ References
     ACM Transactions on Mathematical Software, 38, 1.
 """
 
-import copy
 import logging
 import warnings
 from collections import deque
 from dataclasses import dataclass
-from typing import Callable, Deque, Optional, Tuple, Union
+from typing import Any, Callable, Deque, Optional, Sequence, Tuple, Union
 
 import numpy as np
-from numpy.typing import ArrayLike
 from scipy.optimize import (
     LbfgsInvHessProduct,  # noqa : F401
     OptimizeResult,
 )
 
-from lbfgsb._numba_helpers import NUMBA_AVAILABLE
+from lbfgsb.backend import get_backend, to_host
 from lbfgsb.base import (
     clip2bounds,
     count_var_at_bounds,
@@ -67,8 +65,8 @@ from lbfgsb.bfgsmats import (
     make_X_and_G_respect_strong_wolfe,
     update_lbfgs_matrices,
 )
-from lbfgsb.cauchy import get_cauchy_point
-from lbfgsb.linesearch import line_search
+from lbfgsb.cauchy import CauchyMethod, get_cauchy_point
+from lbfgsb.linesearch import get_trial_point, line_search
 from lbfgsb.scalar_function import (
     JacOption,
     Objective,
@@ -76,8 +74,45 @@ from lbfgsb.scalar_function import (
     ScalarFunction,
     prepare_scalar_function,
 )
-from lbfgsb.subspacemin import get_freev, subspace_minimization
-from lbfgsb.types import NDArrayFloat
+from lbfgsb.subspacemin import (
+    get_free_mask,
+    get_freev,
+    minimize_over_free_variables,
+)
+from lbfgsb.types import Array, NDArrayInt
+
+
+def _form_hess_inv(X: Sequence[Any], G: Sequence[Any]) -> LbfgsInvHessProduct:
+    """Return the approximated inverse Hessian, always on the host."""
+    sk, yk = (
+        np.atleast_2d(np.diff(np.array([to_host(a) for a in seq]), axis=0))
+        for seq in (X, G)
+    )
+    return LbfgsInvHessProduct(sk, yk)
+
+
+class _LazyResult(OptimizeResult):
+    """
+    Result whose ``hess_inv`` is formed when it is accessed for the first time.
+
+    Forming it requires to transfer all the correction pairs to the host, which would
+    be the most expensive part of an iteration on a GPU if done for each callback.
+    """
+
+    def __init__(self, form_hess_inv: Callable[[], Any], **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        object.__setattr__(self, "_form_hess_inv", form_hess_inv)
+
+    def __missing__(self, key: str) -> Any:
+        if key != "hess_inv":
+            raise KeyError(key)
+        self[key] = object.__getattribute__(self, "_form_hess_inv")()
+        return self[key]
+
+    def __reduce__(self) -> Any:
+        # Copied and pickled as a complete result
+        self["hess_inv"]
+        return OptimizeResult, (dict(self),)
 
 
 @dataclass
@@ -94,23 +129,16 @@ class InternalState:
 
 def minimize_lbfgsb(
     *,
-    x0: NDArrayFloat,
+    x0: Array,
     fun: Union[Objective, ObjectiveAndGradient],
     jac: JacOption,
     update_fun_def: Optional[
         Callable[
-            [
-                NDArrayFloat,
-                float,
-                float,
-                NDArrayFloat,
-                Deque[NDArrayFloat],
-                Deque[NDArrayFloat],
-            ],
-            Tuple[float, float, NDArrayFloat, Deque[NDArrayFloat]],
+            [Any, float, float, Any, Deque[Array], Deque[Array]],
+            Tuple[float, float, Any, Deque[Array]],
         ]
     ] = None,
-    bounds: Optional[ArrayLike] = None,
+    bounds: Any = None,
     checkpoint: Optional[OptimizeResult] = None,
     maxcor: int = 10,
     ftarget: Optional[Union[float, Callable[[], float]]] = None,
@@ -119,7 +147,7 @@ def minimize_lbfgsb(
     maxiter: int = 50,
     eps: float = 1e-8,
     maxfun: int = 15000,
-    callback: Optional[Callable[[NDArrayFloat, OptimizeResult], bool]] = None,
+    callback: Optional[Callable[[Any, OptimizeResult], bool]] = None,
     maxls: int = 20,
     finite_diff_rel_step: Optional[float] = None,
     max_steplength: float = 1e8,
@@ -130,7 +158,8 @@ def minimize_lbfgsb(
     iprint: int = -1,
     logger: Optional[logging.Logger] = None,
     is_check_factorizations: bool = False,
-    is_use_numba_jit: bool = True,
+    is_use_numba_jit: Optional[bool] = None,
+    cauchy_method: CauchyMethod = "exact",
 ) -> OptimizeResult:
     r"""
     Minimize a scalar function of one or more variables using the L-BFGS-B algorithm.
@@ -154,12 +183,22 @@ def minimize_lbfgsb(
     The algorithm stores only a limited number of correction pairs to approximate the
     inverse Hessian, making it suitable for large-scale problems.
 
+    NumPy, CuPy, JAX, PyTorch and TensorFlow arrays are supported. The library is
+    inferred from the type of ``x0``, and all computations involving vectors with the
+    size of the problem are performed on its device (CPU or GPU).
+    See :mod:`lbfgsb.backend`.
+
     Parameters
     ----------
-    x0 : ndarray, shape (n,)
+    x0 : array, shape (n,)
         Initial guess. The array contains the starting values of the ``n``
-        independent variables. If bounds are provided, ``x0`` is clipped to the
-        feasible box before the first evaluation.
+        independent variables, which must respect the bounds.
+
+        It is a NumPy, CuPy or JAX array, or a PyTorch or TensorFlow tensor. ``fun``,
+        ``jac`` and ``callback`` then receive arrays of the same type, and the gradient
+        is expected to be of this type too. NumPy arrays are converted to double
+        precision. The precision of the others is not modified, single precision being
+        less accurate.
 
     fun : callable
         Objective function to minimize.
@@ -425,14 +464,23 @@ def minimize_lbfgsb(
         Intended for development and debugging only. Default is ``False``.
 
     is_use_numba_jit : bool, optional
-        Whether to use ``numba`` just-in-time compilation for performance-critical
-        parts of the algorithm.
+        Ignored: numba is no longer used, because the vectorized implementation is
+        equally fast. This parameter will be removed in a future version.
 
-        If ``True`` but ``numba`` is unavailable, a warning is raised and the solver
-        falls back to the pure Python implementation. The expected speed-up for large
-        problems is typically between two and five times. Default is ``True``.
+        .. deprecated:: 1.2
 
-        .. versionadded:: 1.0
+    cauchy_method : {"exact", "approx"}, optional
+        How the generalized Cauchy point is computed.
+
+        - ``"exact"``: first local minimizer of the quadratic model along the projected
+          gradient path.
+        - ``"approx"``: the search is stopped at the first bound which is reached, as
+          proposed by Fei et al. [4]_ for GPUs. An iteration is cheaper when many
+          variables reach their bounds, but more iterations may be required.
+
+        Default is ``"exact"``.
+
+        .. versionadded:: 1.2
 
     Returns
     -------
@@ -441,12 +489,12 @@ def minimize_lbfgsb(
 
         Important fields include:
 
-        ``x`` : ndarray
-            Final solution.
+        ``x`` : array
+            Final solution, with the type of ``x0``.
         ``fun`` : float
             Objective value at the final solution.
-        ``jac`` : ndarray
-            Gradient at the final solution.
+        ``jac`` : array
+            Gradient at the final solution, with the type of ``x0``.
         ``nfev`` : int
             Number of objective-function evaluations.
         ``njev`` : int
@@ -460,7 +508,7 @@ def minimize_lbfgsb(
         ``success`` : bool
             Whether the solver terminated successfully.
         ``hess_inv`` : scipy.optimize.LbfgsInvHessProduct
-            Limited-memory inverse-Hessian approximation.
+            Limited-memory inverse-Hessian approximation, always made of NumPy arrays.
 
     Raises
     ------
@@ -572,33 +620,50 @@ def minimize_lbfgsb(
     .. [3] J. L. Morales and J. Nocedal. L-BFGS-B: Remark on Algorithm 778:
         L-BFGS-B, FORTRAN routines for large scale bound constrained
         optimization. ACM Transactions on Mathematical Software, 38(1), 2011.
-    """
-    if not NUMBA_AVAILABLE and is_use_numba_jit:
-        warnings.warn(
-            "`is_use_numba_jit` set to `True` (default) but numba cannot be imported!"
-            " Falling back to pure python (slower)."
-        )
-        is_use_numba_jit = False
 
+    .. [4] Y. Fei, G. Rong, B. Wang and W. Wang. Parallel L-BFGS-B algorithm on GPU.
+        Computers & Graphics, 40, pp. 1-9, 2014.
+    """
+    if is_use_numba_jit is not None:
+        warnings.warn(
+            "`is_use_numba_jit` is deprecated and ignored: numba is no longer used.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+
+    if cauchy_method not in ("exact", "approx"):
+        raise ValueError("`cauchy_method` must be one of ('exact', 'approx').")
+
+    # The array library is inferred from x0
+    if isinstance(x0, (list, tuple)):
+        x0 = np.asarray(x0, dtype=np.float64)
+    nx = get_backend(x0)
+
+    x0 = nx.as_float_vector(x0)
     lb, ub = get_bounds(x0, bounds)
-    max_steplength_user: float = copy.copy(max_steplength)
+    max_steplength_user: float = max_steplength
 
     # True if all values have lower and upper bounds
     is_boxed: bool = not is_any_inf([lb, ub])
 
-    # applying the bounds to the initial guess x0
-    n = x0.size
-    x = clip2bounds(x0, lb, ub)
+    # Copy the initial guess x0, which has been checked to respect the bounds
+    x: Any = clip2bounds(x0, lb, ub)
+    n: int = x.shape[0]
+
+    # Precision of the arrays
+    eps_x = nx.eps(x)
+    if eps_x > 1e-10:
+        # the default threshold only makes sense in double precision
+        eps_SY = max(eps_SY, eps_x)
 
     # Some display about the problem at hand. The display depends on the value of iprint
-    display_start(
-        np.finfo(float).eps, n, maxcor, count_var_at_bounds(x, lb, ub), iprint
-    )
+    if iprint >= 0 and logger is not None:
+        display_start(eps_x, n, maxcor, count_var_at_bounds(x, lb, ub), iprint, logger)
 
     X, G = initialize_X_and_G(x, checkpoint, maxcor)
 
     # Initialization of the matrices
-    mats = LBFGSB_MATRICES(n)
+    mats = LBFGSB_MATRICES(n, like=x)
 
     # wrapper storing the calls to f and g and handling finite difference approximation
     sf: ScalarFunction = prepare_scalar_function(
@@ -616,24 +681,11 @@ def minimize_lbfgsb(
         sf.ngev = checkpoint.njev
 
     # First evaluation of the objective function if no checkpoint provided
-    if checkpoint is None:
-        f0 = sf.fun(x)
-    else:
-        f0 = checkpoint.fun
+    f0: float = sf.fun(x) if checkpoint is None else checkpoint.fun
 
     # potential update of stop criterion
-    if ftarget is not None:
-        try:
-            _ftarget: Optional[float] = ftarget()  # type: ignore
-        except TypeError:
-            _ftarget = ftarget  # type: ignore
-    else:
-        _ftarget = None
-
-    try:
-        _gtol: float = gtol()  # type: ignore
-    except TypeError:
-        _gtol = gtol  # type: ignore
+    _ftarget: Optional[float] = None if ftarget is None else _get_value(ftarget)
+    _gtol: float = _get_value(gtol)
 
     # Create an internal state instance
     istate = InternalState()
@@ -641,37 +693,41 @@ def minimize_lbfgsb(
     if checkpoint is not None:
         istate.nit = checkpoint.nit
 
+    def form_result(is_lazy: bool = False) -> OptimizeResult:
+        fields = dict(
+            fun=f0,
+            jac=grad,
+            nfev=sf.nfev,
+            njev=sf.ngev,
+            nit=istate.nit,
+            status=istate.warnflag,
+            message=istate.task_str,
+            x=x,
+            success=istate.is_success,
+        )
+        # The sequences are updated by the next iterations
+        _X, _G = tuple(X), tuple(G)
+        if is_lazy:
+            return _LazyResult(lambda: _form_hess_inv(_X, _G), **fields)
+        return OptimizeResult(hess_inv=_form_hess_inv(_X, _G), **fields)
+
     # early check of stop criterion -> Extreme case in which x0 satisfies the
     # criterion, then no optimization is needed and one does not need to compute
     # anything else.
     if is_f0_target_reached(f0, _ftarget, istate):
         # leave the optimization routine
-        if checkpoint is None:
-            if len(X) == 0:
-                X.append(x)
-                G.append(np.zeros_like(x))
-            return OptimizeResult(
-                fun=f0,
-                jac=G[0],
-                nfev=sf.nfev,
-                njev=sf.ngev,
-                nit=istate.nit,
-                status=istate.warnflag,
-                message=istate.task_str,
-                x=x,
-                success=istate.is_success,
-                hess_inv=LbfgsInvHessProduct(
-                    np.diff(np.array(X), axis=0), np.diff(np.array(G), axis=0)
-                ),
-            )
-        else:
+        if checkpoint is not None:
             return checkpoint
+        grad: Any = nx.zeros_like(x)
+        X.append(x)
+        G.append(grad)
+        return form_result()
 
     # Compute the first gradient if no checkpoint provided
     if checkpoint is None:
         grad = sf.grad(x)
     else:
-        grad = checkpoint.jac
+        grad = _like(checkpoint.jac, x)
 
     # Note, no need to further update anything because the scaling is handled by the
     # ScalarFunction instance
@@ -679,29 +735,31 @@ def minimize_lbfgsb(
     # perform an early potential update of the objective function definition and
     # upgrade the gradient and the past sequence of gradients accordingly
     if update_fun_def is not None:
-        f0, f0_old, grad, G = update_fun_def(x, f0, copy.copy(f0), grad, X, G)
+        f0, f0_old, grad, G = update_fun_def(x, f0, f0, grad, X, G)
 
     if len(X) > 0:
         # only happens if checkpoint is provided (L-BFGS-B restart)
-        mats = update_lbfgs_matrices(
-            x.copy(),  # copy otherwise x might be changed in X when updated
-            grad,
-            X,
-            G,
-            maxcor,
-            mats,
-            is_force_update=True,
-            eps=eps_SY,
-            is_check_factorization=is_check_factorizations,
-            is_use_numba_jit=is_use_numba_jit,
-        )
+        try:
+            mats = update_lbfgs_matrices(
+                x,
+                grad,
+                X,
+                G,
+                maxcor,
+                mats,
+                is_force_update=True,
+                eps=eps_SY,
+                is_check_factorization=is_check_factorizations,
+            )
+        except np.linalg.LinAlgError:
+            X, G, mats = deque([x]), deque([grad]), LBFGSB_MATRICES(n, like=x)
     else:
         # Store first res to X and G
-        X.append(np.copy(x))
+        X.append(x)
         G.append(grad)
 
-    # For now the free variables at the cauchy points is an empty set
-    free_vars = np.array([], dtype=np.int_)
+    # Free variables at the cauchy point, which are only used for the display
+    free_vars: NDArrayInt = np.array([], dtype=np.int64)
 
     # Check the infinity norm of the projected gradient
     sbgnrm = projgr(x, grad, lb, ub)
@@ -714,7 +772,7 @@ def minimize_lbfgsb(
     # Note that interruptions due to maxfun are postponed
     # until the completion of the current minimization iteration.
     while (
-        projgr(x, grad, lb, ub) > _gtol
+        sbgnrm > _gtol
         and istate.nit < maxiter
         and sf.nfev < maxfun
         and not istate.is_success
@@ -723,33 +781,49 @@ def minimize_lbfgsb(
             logger.info("\n")
             logger.info(f"ITERATION {istate.nit + 1}\n")
 
-        f0_old = f0 + 0.0  # copy
+        f0_old = f0
 
         # find cauchy point
         x_cp, c = get_cauchy_point(
-            x, grad, lb, ub, mats, iprint, logger, is_use_numba_jit=is_use_numba_jit
-        )
-
-        # Get the free variables for the GCP
-        # Note: no numba needed here
-        free_vars, active_vars = get_freev(
-            x_cp, lb, ub, istate.nit, free_vars, iprint, logger
-        )
-
-        # subspace minimization: find the search direction for the minimization problem
-        xbar: NDArrayFloat = subspace_minimization(
             x,
-            x_cp,
-            free_vars,
-            active_vars,
-            c,
             grad,
             lb,
             ub,
             mats,
-            is_check_factorizations=is_check_factorizations,
-            is_use_numba_jit=is_use_numba_jit,
+            iprint,
+            logger,
+            method=cauchy_method,
         )
+
+        # Get the free variables for the GCP
+        is_free, is_any_free, is_any_active = get_free_mask(x_cp, lb, ub)
+        if iprint > 99 and logger is not None:
+            free_vars, _ = get_freev(
+                x_cp, lb, ub, istate.nit, free_vars, iprint, logger
+            )
+
+        # subspace minimization: find the search direction for the minimization problem
+        try:
+            xbar = minimize_over_free_variables(
+                x,
+                x_cp,
+                is_free,
+                is_any_free,
+                is_any_active,
+                c,
+                grad,
+                lb,
+                ub,
+                mats,
+                is_check_factorizations=is_check_factorizations,
+            )
+        except np.linalg.LinAlgError:
+            # As in the original code, the memory is refreshed if a matrix is not
+            # positive definite because of rounding errors, and the iteration restarts
+            # from the identity, for which no factorization is required.
+            istate.task_str = "RESTART_FROM_SUBSPACE_MINIMIZATION"
+            X, G, mats = deque([x]), deque([grad]), LBFGSB_MATRICES(n, like=x)
+            continue
         d = xbar - x
 
         steplength = line_search(
@@ -763,15 +837,14 @@ def minimize_lbfgsb(
             max_steplength_user,
             is_boxed,
             sf,
-            ftol_linesearch,
-            gtol_linesearch,
-            xtol_linesearch,
+            ftol=ftol_linesearch,
+            gtol=gtol_linesearch,
+            xtol=xtol_linesearch,
             # The maximum number of function evaluation in linesearch must take into
             # account maxfun and the number of call already performed.
-            min(maxls, maxfun - sf.nfev),
-            iprint,
-            logger,
-            is_use_numba_jit=is_use_numba_jit,
+            max_iter=min(maxls, maxfun - sf.nfev),
+            iprint=iprint,
+            logger=logger,
         )
         if steplength is None:
             if len(X) == 1:
@@ -786,10 +859,10 @@ def minimize_lbfgsb(
                 X = deque([X[-1]])
                 G = deque([G[-1]])
                 # Reboot BFGS-Hessian
-                mats = LBFGSB_MATRICES(n)
+                mats = LBFGSB_MATRICES(n, like=x)
         else:
             # x update
-            x += steplength * d
+            x = get_trial_point(x, steplength, d, lb, ub)
 
             # new evaluation -> normally, the function has been updated in
             # the linesearch step
@@ -797,8 +870,10 @@ def minimize_lbfgsb(
 
             if update_fun_def is None:
                 if is_f0_target_reached(f0, _ftarget, istate):
+                    istate.nit += 1  # this iteration is completed
                     break  # the while loop
                 elif is_f0_min_change_reached(f0, f0_old, ftol, istate):
+                    istate.nit += 1  # this iteration is completed
                     break  # the while loop
 
             # perform a potential update of the objective function definition and
@@ -809,57 +884,45 @@ def minimize_lbfgsb(
                 # Check stop criterion: minimum relative change in the
                 # objective function
                 if is_f0_min_change_reached(f0, f0_old, ftol, istate):
+                    istate.nit += 1  # this iteration is completed
                     break  # the while loop
 
                 # Check stop criterion: minimum objective function value
                 elif is_f0_target_reached(f0, _ftarget, istate):
+                    istate.nit += 1  # this iteration is completed
                     break  # the while loop
 
                 # We must check if the updated G satisfy the strong wolfe condition
-                X, G = make_X_and_G_respect_strong_wolfe(
-                    X, G, eps_SY, logger=logger, is_use_numba_jit=is_use_numba_jit
-                )
+                X, G = make_X_and_G_respect_strong_wolfe(X, G, eps_SY, logger=logger)
 
-            mats = update_lbfgs_matrices(
-                x.copy(),  # copy otherwise x might be changed in X when updated
-                grad,
-                X,
-                G,
-                maxcor,
-                mats,
-                is_force_update=False,
-                eps=eps_SY,
-                is_check_factorization=is_check_factorizations,
-                is_use_numba_jit=is_use_numba_jit,
-            )
+            try:
+                mats = update_lbfgs_matrices(
+                    x,
+                    grad,
+                    X,
+                    G,
+                    maxcor,
+                    mats,
+                    # all the past gradients have been modified by update_fun_def
+                    is_force_update=update_fun_def is not None,
+                    eps=eps_SY,
+                    is_check_factorization=is_check_factorizations,
+                )
+            except np.linalg.LinAlgError:
+                X, G, mats = deque([x]), deque([grad]), LBFGSB_MATRICES(n, like=x)
 
             # callback is a user defined mechanism to stop optimization
             # if callback returns True, then it stops.
             # Note: no need to callback if an other stop criterion has already been
             # reached (istate.is_success)
             if callback is not None and not istate.is_success:
-                if callback(
-                    np.copy(x),
-                    OptimizeResult(
-                        fun=f0,
-                        jac=grad,
-                        nfev=sf.nfev,
-                        njev=sf.ngev,
-                        nit=istate.nit,
-                        status=istate.warnflag,
-                        message=istate.task_str,
-                        x=x,
-                        success=istate.is_success,
-                        hess_inv=LbfgsInvHessProduct(
-                            np.atleast_2d(np.diff(np.array(X), axis=0)),
-                            np.atleast_2d(np.diff(np.array(G), axis=0)),
-                        ),
-                    ),
-                ):
+                if callback(nx.copy(x), form_result(is_lazy=not nx.is_numpy)):
                     istate.task_str = "STOP: USER CALLBACK"
                     istate.is_success = True
 
-        display_iter(istate.nit + 1, projgr(x, grad, lb, ub), f0, iprint, logger)
+            sbgnrm = projgr(x, grad, lb, ub)
+
+        display_iter(istate.nit + 1, sbgnrm, f0, iprint, logger)
 
         # Result display
         has_displayed_results = display_results(
@@ -878,36 +941,35 @@ def minimize_lbfgsb(
         istate.task_str = "CONVERGENCE: NORM_OF_PROJECTED_GRADIENT_<=_PGTOL"
         istate.is_success = True
         istate.warnflag = 1
-    elif istate.nit == maxiter:
+    elif not istate.is_success and istate.nit == maxiter:
         istate.task_str = "STOP: TOTAL NO. of ITERATIONS REACHED LIMIT"
         istate.is_success = True
         istate.warnflag = 1
-    elif sf.nfev >= maxfun:
+    elif not istate.is_success and sf.nfev >= maxfun:
         istate.task_str = "STOP: TOTAL NO. of f AND g EVALUATIONS EXCEEDS LIMIT"
         istate.is_success = True
         istate.warnflag = 1
 
     # error: b'ERROR: STPMAX .LT. STPMIN'
-    return OptimizeResult(
-        fun=f0,
-        jac=grad,
-        nfev=sf.nfev,
-        njev=sf.ngev,
-        nit=istate.nit,
-        status=istate.warnflag,
-        message=istate.task_str,
-        x=x,
-        success=istate.is_success,
-        hess_inv=LbfgsInvHessProduct(
-            np.atleast_2d(np.diff(np.array(X), axis=0)),
-            np.atleast_2d(np.diff(np.array(G), axis=0)),
-        ),
-    )
+    return form_result()
+
+
+def _get_value(value: Union[float, Callable[[], float]]) -> float:
+    """Return a tolerance given as a float, or as a function without argument."""
+    if isinstance(value, (int, float, np.number)):
+        return float(value)
+    return value()
+
+
+def _like(a: Any, x: Array) -> Any:
+    """Return `a` as an array of the same library, data type and device as x."""
+    nx = get_backend(x)
+    return a if nx.is_array(a) else nx.from_numpy(to_host(a), x)
 
 
 def initialize_X_and_G(
-    x: NDArrayFloat, checkpoint: Optional[OptimizeResult], maxcor: int
-) -> Tuple[Deque[NDArrayFloat], Deque[NDArrayFloat]]:
+    x: Array, checkpoint: Optional[OptimizeResult], maxcor: int
+) -> Tuple[Deque[Array], Deque[Array]]:
     """
     Initialize the sequence of adjusted values and associated gradients.
 
@@ -917,7 +979,7 @@ def initialize_X_and_G(
 
     Parameters
     ----------
-    x : NDArrayFloat
+    x : Array
         Adjusted values.
     checkpoint : Optional[OptimizeResult]
         Optional checkpoint (see solver restart).
@@ -926,14 +988,14 @@ def initialize_X_and_G(
 
     Returns
     -------
-    Tuple[Deque[NDArrayFloat], Deque[NDArrayFloat]]
+    Tuple[Deque[Array], Deque[Array]]
         X and G.
     """
     # Initialize X and G
     # Deque = similar to list but with faster operations to remove and add
     # values to extremities
-    X: Deque[NDArrayFloat] = deque()
-    G: Deque[NDArrayFloat] = deque()
+    X: Deque[Array] = deque()
+    G: Deque[Array] = deque()
 
     # if it is a L-BFGS-B restart (checkpoint is provided), then X and G are restored
     # from x, jac and the sequence of differences sk and yk stored in the inverse
@@ -942,34 +1004,35 @@ def initialize_X_and_G(
         return X, G
 
     # x0 and checkpoint.x should be the same otherwisee there is an issue
-    try:
-        np.testing.assert_equal(x, checkpoint.x)
-    except AssertionError as e:
+    nx = get_backend(x)
+    x_host = to_host(x)
+    if not np.array_equal(x_host, to_host(checkpoint.x)):
         raise ValueError(
             "When 'checkpoint' is provided (L-BFGS-B restart), x0 and checkpoint.x"
             " should be equal!"
-        ) from e
+        )
     n_corrs, n = checkpoint.hess_inv.sk.shape
     if n_corrs == 0:
         return X, G
 
-    if n != x.size:
+    if n != x_host.size:
         raise ValueError(
             f"The size of correction vector ({n}) does"
-            f" not match the size of x ({x.size})!"
+            f" not match the size of x ({x_host.size})!"
         )
     # restore the past X and G
     # sk and yk are ordered from the oldest to the newest pair: the past points are
     # obtained by subtracting the cumulative sums starting from the newest pair.
-    for x, g in zip(
-        checkpoint.x - np.cumsum(checkpoint.hess_inv.sk[::-1], axis=0)[::-1],
-        checkpoint.jac - np.cumsum(checkpoint.hess_inv.yk[::-1], axis=0)[::-1],
+    # The correction pairs are stored on the host.
+    for past_x, past_g in zip(
+        x_host - np.cumsum(checkpoint.hess_inv.sk[::-1], axis=0)[::-1],
+        to_host(checkpoint.jac) - np.cumsum(checkpoint.hess_inv.yk[::-1], axis=0)[::-1],
     ):
         if len(X) > maxcor:
             X.popleft()
             G.popleft()
-        X.append(x)
-        G.append(g)
+        X.append(nx.from_numpy(past_x, x))
+        G.append(nx.from_numpy(past_g, x))
     # at this point, X and G do not have x nor jac -> it is added a bit later
     return X, G
 

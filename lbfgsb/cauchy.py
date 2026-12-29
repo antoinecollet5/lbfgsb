@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2025 Antoine COLLET
+# Copyright (c) 2024-2026 Antoine COLLET
 
-"""
+r"""
 Implement a function to compute the generalized Cauchy point (GCP) for the L-BFGS-B
 algorithm, mainly for internal use.
 
@@ -15,6 +15,34 @@ After passing a break point, one or more coordinates of x will be fixed at the b
 We search the first local minimum of m(x) by examining the intervals [t[i-1], t[i]]
 sequentially.
 
+Data-parallel version
+^^^^^^^^^^^^^^^^^^^^^
+
+The sequential examination of the breakpoints is not suitable for a GPU. Fei et al.
+[2] noticed that the minimizer almost always lies in the first interval, or close to
+its end, and replace the GCP by min(t1, t*), with t* the unconstrained minimizer of
+the first interval. This only needs one reduction, and is available here with
+``method="approx"``.
+
+With ``method="exact"``, the default, the GCP is not approximated. If the minimizer
+lies in the first interval, it is returned at the same cost as in [2]. Otherwise, the
+breakpoints are sorted and the intervals are examined simultaneously, by blocks. This
+is possible because the quantities updated by the sequential algorithm are prefix sums
+over the sorted breakpoints. Let :math:`d^{(j)}` be the direction in the interval
+:math:`j` starting at :math:`t_j`, :math:`F_j=\|d^{(j)}\|^2`,
+:math:`p_j=W^T d^{(j)}` and :math:`c_j=W^T(x(t_j)-x)`, then:
+
+.. math::
+
+    p_{j+1} = p_j + g_j W_j, \quad c_{j+1} = c_j + (t_{j+1} - t_j) p_j, \quad
+    F_{j+1} = F_j - g_j^2
+
+    f'_j = -F_j + \theta t_j F_j - p_j^T M c_j, \quad
+    f''_j = \theta F_j - p_j^T M p_j
+
+and the GCP is in the first interval for which
+:math:`-f'_j / f''_j < t_{j+1} - t_j`.
+
 Functions
 ^^^^^^^^^
 
@@ -26,18 +54,25 @@ Functions
 Reference:
 [1] R. H. Byrd, P. Lu, and J. Nocedal (1995). A limited memory algorithm for bound
 constrained optimization.
+[2] Y. Fei, G. Rong, B. Wang and W. Wang (2014). Parallel L-BFGS-B algorithm on GPU.
+Computers & Graphics, 40, pp. 1-9.
 """
 
 import logging
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 import numpy as np
+from typing_extensions import Literal
 
-from lbfgsb._numba_helpers import njit
-from lbfgsb.bfgsmats import LBFGSB_MATRICES, bmv, bmv_numba
-from lbfgsb.types import NDArrayFloat, NDArrayInt
+from lbfgsb.backend import Backend, get_backend
+from lbfgsb.bfgsmats import LBFGSB_MATRICES, bmv
+from lbfgsb.types import Array, NDArrayFloat
 
-_FLOAT_MAX = np.finfo(np.float64).max
+CauchyMethod = Literal["exact", "approx"]
+
+# Number of breakpoints examined at once: first block, and growth factor
+_FIRST_BLOCK_SIZE = 1024
+_BLOCK_GROWTH = 8
 
 
 def display_start_point(
@@ -84,480 +119,201 @@ def display_start_point(
     logger.info(f"Distance to the stationary point =  {delta_t_min}")
 
 
-def _get_cauchy_point_numpy(
-    x: NDArrayFloat,
-    grad: NDArrayFloat,
-    lb: NDArrayFloat,
-    ub: NDArrayFloat,
-    W: NDArrayFloat,
+def _start_kernel(
+    nx: Backend,
+    x: Array,
+    grad: Array,
+    lb: Array,
+    ub: Array,
+    Y: Array,
+    S: Array,
     theta: float,
-    invMfactors: Tuple[NDArrayFloat, NDArrayFloat],
-    use_factor: bool,
-    iprint: int,
+) -> Any:
+    """Return the breakpoints, the initial direction, and what defines f' and f''."""
+    safe_grad = nx.where(grad == 0.0, 1.0, grad)
+    t = nx.where(
+        grad < 0.0,
+        (x - ub) / safe_grad,
+        nx.where(grad > 0.0, (x - lb) / safe_grad, np.inf),
+    )
+    # Variables which are already at their bound do not move
+    d = nx.where(t > 0.0, -grad, 0.0)
+    t = nx.where(t > 0.0, t, np.inf)
+    return (
+        t,
+        d,
+        nx.pack(x, nx.dot(d, d), nx.min(t), nx.tdot(Y, d), theta * nx.tdot(S, d)),
+    )
+
+
+def _point_kernel(
+    nx: Backend, x: Array, d: Array, lb: Array, ub: Array, t: Array, t_cp: float
+) -> Any:
+    """Return P(x - t_cp * grad). Variables past their breakpoint are at the bound."""
+    x_cp = nx.where(t <= t_cp, nx.where(d > 0.0, ub, lb), nx.clip(x + t_cp * d, lb, ub))
+    return nx.where(d == 0.0, x, x_cp)
+
+
+def _block_kernel(
+    nx: Backend,
+    idx: Array,
+    t: Array,
+    grad: Array,
+    Y: Array,
+    S: Array,
+    theta: float,
+    M: Array,
+    state: Array,
+    f2_min: float,
+) -> Any:
+    """
+    Examine simultaneously the intervals ending at the sorted breakpoints `idx`.
+
+    `state` is made of F, t, p and c at the beginning of the block.
+    """
+    m2 = M.shape[0]
+    t_end = nx.take(t, idx)
+    # The block is padded with infinite breakpoints
+    is_valid = nx.isfinite(t_end)
+    g = nx.where(is_valid, nx.take(grad, idx), 0.0)
+    W = nx.concatenate([nx.take(Y, idx), theta * nx.take(S, idx)], axis=1)
+    gW = g[:, None] * W
+
+    # Quantities after each breakpoint, and shifted: at the beginning of each interval
+    F_next = state[0] - nx.cumsum(g * g)
+    F = nx.concatenate([state[0:1], F_next[:-1]])
+    p_next = state[2 : 2 + m2] + nx.cumsum(gW, axis=0)
+    p = nx.concatenate([state[2 : 2 + m2][None, :], p_next[:-1]])
+    t_start = nx.concatenate([state[1:2], t_end[:-1]])
+    dt = nx.where(is_valid, t_end - t_start, 0.0)
+    c_next = state[2 + m2 :] + nx.cumsum(dt[:, None] * p, axis=0)
+    c = nx.concatenate([state[2 + m2 :][None, :], c_next[:-1]])
+
+    pM = nx.dot(p, M)
+    f_prime = (theta * t_start - 1.0) * F - nx.sum(pM * c, axis=1)
+    f_second = theta * F - nx.sum(pM * p, axis=1)
+    f_second = nx.where(f_second > f2_min, f_second, f2_min)
+    dt_min = -f_prime / f_second
+
+    is_gcp = is_valid & (dt_min < dt)
+    j = nx.argmax(is_gcp)
+    return nx.pack(
+        t,
+        nx.any(is_gcp),
+        nx.take(t_start, j),
+        nx.take(dt_min, j),
+        nx.take(p, j),
+        nx.take(c, j),
+        F_next[-1],
+        nx.max(nx.where(is_valid, t_end, state[1])),
+        nx.all(is_valid),
+        p_next[-1],
+        c_next[-1],
+    )
+
+
+def _last_kernel(nx: Backend, d: Array, t: Array, Y: Array, S: Array, theta: float):
+    """Return F and p for the unbounded interval, after all breakpoints."""
+    d = nx.where(nx.isfinite(t), 0.0, d)
+    return nx.pack(d, nx.dot(d, d), nx.tdot(Y, d), theta * nx.tdot(S, d))
+
+
+def _get_cauchy_point(
+    nx: Backend,
+    x: Array,
+    grad: Array,
+    lb: Array,
+    ub: Array,
+    mats: LBFGSB_MATRICES,
+    method: CauchyMethod,
+    iprint: int = -1,
     logger: Optional[logging.Logger] = None,
-):
-    eps_f_sec = 1e-30
-    x_cp: NDArrayFloat = x.copy()
+) -> Tuple[Any, NDArrayFloat]:
+    """Compute the GCP with data-parallel operations only."""
+    m2 = 2 * mats.S.shape[1]
+    # The state c = W'(xcp - x) = 0.
+    c = np.zeros(m2)
+    t, d, packed = nx.call(_start_kernel, x, grad, lb, ub, mats.Y, mats.S, mats.theta)
+    dd, t_first, p = nx.unpack(packed, (), (), (m2,))
 
-    # To define the breakpoints in each coordinate direction, we compute
-    t = np.empty_like(grad)
-    t.fill(np.inf)
-    # masks
-    neg = grad < 0
-    pos = grad > 0
-    # update breakpoints
-    t[neg] = (x[neg] - ub[neg]) / grad[neg]
-    t[pos] = (x[pos] - lb[pos]) / grad[pos]
+    def point(t_cp: float) -> Any:
+        return nx.call(_point_kernel, x, d, lb, ub, t, t_cp)
 
-    # used to store the Cauchy direction `P(x-tg)-x`.
-    d = np.where(t == 0, 0.0, -grad)
+    f_second: float = mats.theta * dd
+    # Either all variables are at a bound or the quadratic model is unusable
+    if dd == 0.0 or not np.isfinite(f_second) or not np.isfinite(p).all():
+        return nx.copy(x), c
 
-    # In the end, F is the list of ordered breakpoint indices
-    # sort {t;,i = 1,. ..,n} in increasing order to obtain the ordered
-    # set {tj :tj <= tj+1 ,j = 1, ...,n}.
-    # Keep only the indices where t > 0
-    # Note: sorts only positive breakpoints to reduces sort cost from O(n log n)
-    # to O(k log k) where k ≪ n in practice
-    pos_idx = np.flatnonzero(t > 0)
-    sorted_t_idx: NDArrayInt = pos_idx[np.argsort(t[pos_idx])]
-
-    # Initialization
-    p = W.T @ d  # 2mn operations
-
-    # Initialize c = W'(xcp - x) = 0.
-    c: NDArrayFloat = np.zeros(p.size)
-
-    # Initialize f1
-    f_prime: float = -d.dot(d)  # n operations
-
-    # Initialize derivative f2.
-    f_second: float = -theta * f_prime
-    f2_org: float = f_second + 0.0  # make a copy
-
-    # Update f2 with - d^{T} @ W @ M @ W^{T} @ d = - p^{T} @ M @ p
-    # old way: f2 = f2 - p.dot(M.dot(p))  # O(m^{2}) operations
-    # new_way: not at first iteration -> invMfactors and M are worse zero.
-    # And cho_solve produces nan so we use bmv
-    if use_factor:
-        f_second = f_second - p.dot(bmv(invMfactors, p))  # O(m^{2}) operations
+    # This is a trick of the original FORTRAN code that prevents very low values of f2
+    f2_min = f_second * (1e-30 if nx.eps(x) < 1e-15 else nx.eps(x))
+    if mats.use_factor:
+        f_second -= float(p @ bmv(mats.invMfactors, p))
+    f_second = max(f_second, f2_min)
+    if not np.isfinite(f_second) or f_second <= 0.0:
+        return nx.copy(x), c
 
     # dtm in the fortran code
-    delta_t_min: float = -f_prime / f_second
+    dt_min: float = dd / f_second
+    display_start_point(1, -dd, f_second, t_first, dt_min, iprint, logger)
+    if dt_min <= t_first or method == "approx":
+        t_cp = min(dt_min, t_first)
+        return point(t_cp), t_cp * p
 
-    # Number of breakpoints
-    nbreak = len(sorted_t_idx)
-    # Handler the case where there are no breakpoints
-    if nbreak == 0:
-        # is a zero vector, return with the initial xcp as GCP.
-        return x_cp, c
-
-    # iter in the fortran code and b in [1]
-    _i = 0
-    # break point index (b in section 4 [1])
-    ibp: int = sorted_t_idx[_i].item()
-    # value of the smallest breakpoint, t in section 4 [1]
-    t_cur: float = t[ibp]
-    # previous breakpoint value
-    t_old = 0.0
-
-    delta_t: float = t_cur - 0.0
-
-    # Number of the breakpoint segment -> Nseg in Fortran
-    nseg: int = 1
-
-    if iprint >= 99 and logger is not None:
-        logger.info(f"There are {nbreak} breakpoints ")
-
-    # flag
-    is_gpc_found = False
-
-    nbreak = len(sorted_t_idx)
-    while _i < nbreak:
-        display_start_point(
-            nseg, f_prime, f_second, delta_t, delta_t_min, iprint, logger
+    # The minimizer is not in the first interval
+    M = nx.from_numpy(mats.M if mats.use_factor else np.zeros((m2, m2)), x)
+    order = nx.argsort(t)
+    n: int = x.shape[0]
+    F, t_cp = dd, 0.0
+    start, size = 0, _FIRST_BLOCK_SIZE
+    is_full = 1.0  # whether all the breakpoints of the block are finite
+    while start < n and is_full:
+        packed = nx.call(
+            _block_kernel,
+            order[start : start + size],
+            t,
+            grad,
+            mats.Y,
+            mats.S,
+            mats.theta,
+            M,
+            nx.from_numpy(np.concatenate([[F, t_cp], p, c]), x),
+            f2_min,
         )
-
-        if delta_t_min < delta_t:
-            is_gpc_found = True
-            break
-
-        # Fix one variable and reset the corresponding component of d to zero.
-        if d[ibp] > 0:
-            x_cp[ibp] = ub[ibp]
-        elif d[ibp] < 0:
-            x_cp[ibp] = lb[ibp]
-        zb = x_cp[ibp] - x[ibp]
-
-        if iprint >= 100 and logger is not None:
-            # ibp +1 to match the Fortran code (because index starts at 1)
-            logger.info(f"Variable  {ibp + 1} is fixed.")
-
-        c += delta_t * p
-        W_b = W[ibp, :]
-        g_b = grad[ibp]
-
-        # Update the derivative information
-        # 1) Old way
-        # f1 += delta_t * f2 + g_b * (g_b + theta * zb - W_b.dot(M.dot(c)))
-        # f2 -= g_b * (g_b * theta + W_b.dot(M.dot(2 * p + g_b * W_b)))
-        # 2) New way with the cholesky factorization
-        f_prime += delta_t * f_second + g_b * (g_b + theta * zb)
-        f_second -= g_b * g_b * theta
-
-        # First iteration -> invMfactors and M are worse zero.
-        # And cho_solve produces nan
-        if use_factor:
-            invMWb = bmv(invMfactors, W_b)
-            f_prime -= g_b * invMWb.dot(c)
-            f_second -= g_b * (2.0 * invMWb.dot(p) + g_b * invMWb.dot(W_b))
-
-        # this is a trick of the original FORTRAN code that prevents very low
-        # values of f2
-        f_second = max(f_second, eps_f_sec * f2_org)
-
-        # Fix one variable and reset the corresponding component of d to zero.
-        p += g_b * W_b
-        d[ibp] = 0
-        delta_t_min = -f_prime / f_second
-        t_old = t_cur + 0.0  # copy
-
-        _i += 1
-        if _i + 1 < nbreak:
-            ibp = sorted_t_idx[_i + 1].item()
-            t_cur = t[ibp]
-        else:
-            # to ensure that delta_t > delta_t_min and break the while
-            t_cur = np.inf
-
-        delta_t = t_cur - t_old
-        nseg += 1
-
-    if iprint >= 99 and logger is not None:
-        if is_gpc_found:
-            logger.info("GCP found in this segment")
-            display_start_point(
-                nseg, f_prime, f_second, None, delta_t_min, iprint, logger
-            )
-
-    delta_t_min = 0 if delta_t_min < 0 else delta_t_min
-    t_old += delta_t_min
-
-    mask = t >= t_cur
-    x_cp[mask] = x[mask] + t_old * d[mask]
-
-    return x_cp, c + delta_t_min * p
-
-
-@njit(cache=True)
-def _all_finite_numba(x: NDArrayFloat) -> bool:
-    for i in range(x.size):
-        if not np.isfinite(x[i]):
-            return False
-    return True
-
-
-@njit(cache=True)
-def _safe_sumsq_numba(x: NDArrayFloat) -> float:
-    """
-    Return sum(x**2) without emitting overflow warnings.
-
-    If the squared norm cannot be represented in float64, return np.inf.
-    """
-    max_abs = 0.0
-
-    for i in range(x.size):
-        ax = abs(x[i])
-        if ax > max_abs:
-            max_abs = ax
-
-    if max_abs == 0.0:
-        return 0.0
-
-    if not np.isfinite(max_abs):
-        return np.inf
-
-    scaled_sum = 0.0
-    for i in range(x.size):
-        y = x[i] / max_abs
-        scaled_sum += y * y
-
-    if scaled_sum == 0.0:
-        return 0.0
-
-    # Need max_abs**2 * scaled_sum <= FLOAT_MAX.
-    # Avoid computing max_abs**2 directly before checking.
-    limit = np.sqrt(_FLOAT_MAX / scaled_sum)
-
-    if max_abs > limit:
-        return np.inf
-
-    return max_abs * max_abs * scaled_sum
-
-
-@njit(cache=True)
-def _safe_delta_t_min_numba(f_prime: float, f_second: float) -> float:
-    """
-    Safely compute -f_prime / f_second.
-
-    Returns np.inf when the local quadratic model is unusable.
-    """
-    if not np.isfinite(f_prime):
-        return np.inf
-
-    if not np.isfinite(f_second):
-        return np.inf
-
-    if f_second <= 0.0:
-        return np.inf
-
-    return -f_prime / f_second
-
-
-@njit(cache=True)
-def _safe_curvature_floor_numba(
-    f_second: float,
-    f2_org: float,
-    eps_f_sec: float,
-) -> float:
-    """Apply the curvature floor only when meaningful."""
-    if not np.isfinite(f_second):
-        return np.inf
-
-    if not np.isfinite(f2_org):
-        return f_second
-
-    if f2_org <= 0.0:
-        return f_second
-
-    floor = eps_f_sec * f2_org
-
-    if f_second < floor:
-        return floor
-
-    return f_second
-
-
-@njit(cache=True)
-def _get_cauchy_point_numba(
-    x: NDArrayFloat,
-    grad: NDArrayFloat,
-    lb: NDArrayFloat,
-    ub: NDArrayFloat,
-    W: NDArrayFloat,
-    theta: float,
-    invMfactors: Tuple[NDArrayFloat, NDArrayFloat],
-    use_factor: bool,
-):
-    n = x.size
-    m = W.shape[1]
-    eps_f_sec = 1e-30
-
-    x_cp = x.copy()
-    t = np.empty(n)
-    d = np.empty(n)
-
-    # Breakpoints
-    for i in range(n):
-        gi = grad[i]
-
-        if gi < 0.0:
-            t[i] = (x[i] - ub[i]) / gi
-        elif gi > 0.0:
-            t[i] = (x[i] - lb[i]) / gi
-        else:
-            t[i] = np.inf
-
-        d[i] = -gi if t[i] != 0.0 else 0.0
-
-    # If the initial search direction is already non-finite, stop early.
-    if not _all_finite_numba(d):
-        return x_cp, np.zeros(m)
-
-    # Positive breakpoints
-    pos_idx = np.empty(n, dtype=np.int64)
-    k = 0
-
-    for i in range(n):
-        if t[i] > 0.0:
-            pos_idx[k] = i
-            k += 1
-
-    if k == 0:
-        return x_cp, np.zeros(m)
-
-    pos_idx = pos_idx[:k]
-    pos_idx = pos_idx[np.argsort(t[pos_idx])]
-
-    # Initialization
-    p = W.T @ d
-    c = np.zeros(m)
-
-    if not _all_finite_numba(p):
-        return x_cp, c
-
-    dd = _safe_sumsq_numba(d)
-
-    # If ||d||^2 overflows, the local quadratic model is unusable.
-    # Return the current finite Cauchy state instead of propagating inf/nan.
-    if not np.isfinite(dd):
-        return x_cp, c
-
-    f_prime = -dd
-    f_second = theta * dd
-    f2_org = f_second
-
-    if not np.isfinite(f_second) or f_second <= 0.0:
-        return x_cp, c
-
-    if use_factor:
-        tmp = bmv_numba(*invMfactors, p)
-
-        if not _all_finite_numba(tmp):
-            return x_cp, c
-
-        correction = np.dot(p, tmp)
-
-        if not np.isfinite(correction):
-            return x_cp, c
-
-        f_second -= correction
-
-    f_second = _safe_curvature_floor_numba(f_second, f2_org, eps_f_sec)
-
-    delta_t_min = _safe_delta_t_min_numba(f_prime, f_second)
-
-    if not np.isfinite(delta_t_min):
-        return x_cp, c
-
-    t_old = 0.0
-    ibp = pos_idx[0]
-    t_cur = t[ibp]
-    delta_t = t_cur
-    i = 0
-
-    while i < k:
-        if not np.isfinite(delta_t):
-            return x_cp, c
-
-        if delta_t_min < delta_t:
-            break
-
-        zb = ub[ibp] - x[ibp] if d[ibp] > 0.0 else lb[ibp] - x[ibp]
-
-        if not np.isfinite(zb):
-            return x_cp, c
-
-        x_cp[ibp] = x[ibp] + zb
-
-        # c += delta_t * p
-        if not _all_finite_numba(p):
-            return x_cp, c
-
-        c += delta_t * p
-
-        if not _all_finite_numba(c):
-            return x_cp, np.zeros(m)
-
-        Wb = W[ibp]
-        gb = grad[ibp]
-
-        if not np.isfinite(gb):
-            return x_cp, c
-
-        # Update f_prime and f_second carefully.
-        f_prime += delta_t * f_second + gb * (gb + theta * zb)
-        f_second -= gb * gb * theta
-
-        if not np.isfinite(f_prime) or not np.isfinite(f_second):
-            return x_cp, c
-
-        if use_factor:
-            invMWb = bmv_numba(*invMfactors, Wb)
-
-            if not _all_finite_numba(invMWb):
-                return x_cp, c
-
-            dot_invMWb_c = np.dot(invMWb, c)
-            dot_invMWb_p = np.dot(invMWb, p)
-            dot_invMWb_Wb = np.dot(invMWb, Wb)
-
-            if (
-                not np.isfinite(dot_invMWb_c)
-                or not np.isfinite(dot_invMWb_p)
-                or not np.isfinite(dot_invMWb_Wb)
-            ):
-                return x_cp, c
-
-            f_prime -= gb * dot_invMWb_c
-            f_second -= gb * (2.0 * dot_invMWb_p + gb * dot_invMWb_Wb)
-
-            if not np.isfinite(f_prime) or not np.isfinite(f_second):
-                return x_cp, c
-
-        f_second = _safe_curvature_floor_numba(f_second, f2_org, eps_f_sec)
-
-        if not np.isfinite(f_second) or f_second <= 0.0:
-            return x_cp, c
-
-        p += gb * Wb
-
-        if not _all_finite_numba(p):
-            return x_cp, c
-
-        d[ibp] = 0.0
-
-        delta_t_min = _safe_delta_t_min_numba(f_prime, f_second)
-
-        if not np.isfinite(delta_t_min):
-            return x_cp, c
-
-        t_old = t_cur
-
-        i += 1
-
-        if i < k:
-            ibp = pos_idx[i]
-            t_cur = t[ibp]
-            delta_t = t_cur - t_old
-        else:
-            t_cur = np.inf
-            delta_t = t_cur
-
-    if delta_t_min < 0.0:
-        delta_t_min = 0.0
-
-    t_old += delta_t_min
-
-    if not np.isfinite(t_old):
-        return x_cp, c
-
-    for i in range(n):
-        if t[i] >= t_cur:
-            xi = x[i] + t_old * d[i]
-
-            if np.isfinite(xi):
-                x_cp[i] = xi
-            else:
-                return x_cp, c
-
-    c += delta_t_min * p
-
-    if not _all_finite_numba(c):
-        return x_cp, np.zeros(m)
-
-    return x_cp, c
+        is_found, t_start, dt_min, p_gcp, c_gcp, F, t_end, is_full, p, c_end = (
+            nx.unpack(packed, (), (), (), (m2,), (m2,), (), (), (), (m2,), (m2,))
+        )
+        if is_found:
+            dt_min = max(dt_min, 0.0)
+            if iprint >= 99 and logger is not None:
+                logger.info("GCP found in this segment")
+                logger.info(f"Distance to the stationary point =  {dt_min}")
+            return point(t_start + dt_min), c_gcp + dt_min * p_gcp
+        t_cp, c = t_end, c_end
+        start += size
+        size *= _BLOCK_GROWTH
+
+    # All breakpoints are passed: only the variables without bound still move
+    F, p = nx.unpack(nx.call(_last_kernel, d, t, mats.Y, mats.S, mats.theta), (), (m2,))
+    if F > 0.0:
+        Mp = mats.M @ p if mats.use_factor else np.zeros(m2)
+        f_prime = (mats.theta * t_cp - 1.0) * F - float(Mp @ c)
+        f_second = max(mats.theta * F - float(Mp @ p), f2_min)
+        dt_min = max(-f_prime / f_second, 0.0)
+        t_cp += dt_min
+        c = c + dt_min * p
+    return point(t_cp), c
 
 
 def get_cauchy_point(
-    x: NDArrayFloat,
-    grad: NDArrayFloat,
-    lb: NDArrayFloat,
-    ub: NDArrayFloat,
+    x: Array,
+    grad: Array,
+    lb: Array,
+    ub: Array,
     mats: LBFGSB_MATRICES,
     iprint: int,
     logger: Optional[logging.Logger] = None,
-    is_use_numba_jit: bool = False,
-) -> Tuple[NDArrayFloat, NDArrayFloat]:
+    method: CauchyMethod = "exact",
+) -> Tuple[Any, NDArrayFloat]:
     r"""
     Computes the generalized Cauchy point (GCP).
 
@@ -573,13 +329,13 @@ def get_cauchy_point(
 
     Parameters
     ----------
-    x : NDArrayFloat
+    x : Array
         Starting point for the GCP computation.
-    grad : NDArrayFloat
+    grad : Array
         Gradient of fun with respect to x.
-    lb : NDArrayFloat
+    lb : Array
         Lower bound vector.
-    ub : NDArrayFloat
+    ub : Array
         Upper bound vector.
     mats: LBFGSB_MATRICES
         Wrapper for L-BFGS-B matrices.
@@ -591,15 +347,15 @@ def get_cauchy_point(
     logger: Optional[Logger], optional
         :class:`logging.Logger` instance. If None, nothing is displayed, no matter the
         value of `iprint`, by default None.
-    is_use_numba_jit: bool
-        Whether to use `numba` just-in-time compilation to speed-up the computation
-        intensive part of the algorithm. The default is False.
-        .. versionadded:: 1.0
+    method : {"exact", "approx"}, optional
+        Whether to compute the exact GCP, or the approximation of Fei et al. (2014),
+        which stops at the first breakpoint. The default is "exact".
+        .. versionadded:: 1.2
 
     Returns
     -------
-    Tuple[NDArrayFloat, NDArrayFloat]
-        The array of Cauchy points and c = W @ (Zc - Zk).
+    Tuple[Array, NDArrayFloat]
+        The array of Cauchy points and c = W^T @ (xcp - x), always on the host.
 
     References
     ----------
@@ -612,28 +368,16 @@ def get_cauchy_point(
     * J.L. Morales and J. Nocedal. L-BFGS-B: Remark on Algorithm 778: L-BFGS-B,
       FORTRAN routines for large scale bound constrained optimization (2011),
       ACM Transactions on Mathematical Software, 38, 1.
+    * Y. Fei, G. Rong, B. Wang and W. Wang. Parallel L-BFGS-B algorithm on GPU,
+      (2014), Computers & Graphics, 40, pp. 1-9.
     """
     # Note: the variable names follow the FORTRAN original implementation
+    nx = get_backend(x)
+
     if iprint >= 99 and logger is not None:
         logger.info("---------------- CAUCHY entered-------------------")
 
-    if is_use_numba_jit:
-        x_cp, c = _get_cauchy_point_numba(
-            x, grad, lb, ub, mats.W, mats.theta, mats.invMfactors, mats.use_factor
-        )
-    else:
-        x_cp, c = _get_cauchy_point_numpy(
-            x,
-            grad,
-            lb,
-            ub,
-            mats.W,
-            mats.theta,
-            mats.invMfactors,
-            mats.use_factor,
-            iprint,
-            logger,
-        )
+    x_cp, c = _get_cauchy_point(nx, x, grad, lb, ub, mats, method, iprint, logger)
 
     if logger is not None:
         if iprint > 100:

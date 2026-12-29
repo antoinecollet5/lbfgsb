@@ -1,18 +1,22 @@
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2025 Antoine COLLET
+# Copyright (c) 2024-2026 Antoine COLLET
 
 import copy
 import functools
 import logging
 import re
-from typing import Deque
+import warnings
+from collections import deque
+from typing import Any, Deque
 
+import lbfgsb.main as main_module
 import numpy as np
 import pytest
 from lbfgsb import InternalState, minimize_lbfgsb
 from lbfgsb.main import initialize_X_and_G, is_f0_target_reached
 from lbfgsb.types import NDArrayFloat
 from scipy.optimize import (
+    Bounds,
     LbfgsInvHessProduct,  # noqa : F401
     OptimizeResult,
     minimize,
@@ -68,8 +72,7 @@ def update_fun_def_does_nothing(
     return f0, f0_old, grad, G
 
 
-@pytest.mark.parametrize("is_use_numba_jit", (True, False))
-def test_minimize_quad(is_use_numba_jit: bool) -> None:
+def test_minimize_quad() -> None:
     # 1) parameters definition
     ftol = 1e-5
     gtol = 1e-5
@@ -90,7 +93,6 @@ def test_minimize_quad(is_use_numba_jit: bool) -> None:
         logger=logger,
         iprint=1000,
         is_check_factorizations=True,
-        is_use_numba_jit=is_use_numba_jit,
     )
 
     # 3) Check the results correctness
@@ -127,8 +129,7 @@ def grad_rosenbrock(x) -> NDArrayFloat:
     return g
 
 
-@pytest.mark.parametrize("is_use_numba_jit", (True, False))
-def test_minimize_rozenbrock(is_use_numba_jit: bool) -> None:
+def test_minimize_rozenbrock() -> None:
     # 1) parameters definition
     ftol = 1e-5
     gtol = 1e-5
@@ -149,7 +150,6 @@ def test_minimize_rozenbrock(is_use_numba_jit: bool) -> None:
         logger=logger,
         iprint=1000,
         is_check_factorizations=True,
-        is_use_numba_jit=is_use_numba_jit,
     )
     x_opt = np.array([1, 1])
     np.testing.assert_allclose(x_opt, opt_rosenbrock.x, rtol=1e-3)
@@ -199,8 +199,7 @@ def grad_beale(x):
     )
 
 
-@pytest.mark.parametrize("is_use_numba_jit", (True, False))
-def test_minimize_beale(is_use_numba_jit: bool) -> None:
+def test_minimize_beale() -> None:
     # 1) parameters definition
     ftol = 1e-14
     gtol = 1e-10
@@ -217,7 +216,6 @@ def test_minimize_beale(is_use_numba_jit: bool) -> None:
         bounds=bounds,
         ftol=ftol,
         gtol=gtol,
-        is_use_numba_jit=is_use_numba_jit,
     )
 
     # 3) Check the results correctness
@@ -237,8 +235,7 @@ def test_minimize_beale(is_use_numba_jit: bool) -> None:
     )
 
 
-@pytest.mark.parametrize("is_use_numba_jit", (True, False))
-def test_early_stop(is_use_numba_jit: bool) -> None:
+def test_early_stop() -> None:
     """Early stop because of target stop criterion."""
     x0 = np.array([2.5, -1.3])
     res = minimize_lbfgsb(
@@ -247,7 +244,6 @@ def test_early_stop(is_use_numba_jit: bool) -> None:
         jac=grad_quad,
         ftarget=1000,
         is_check_factorizations=True,
-        is_use_numba_jit=is_use_numba_jit,
     )
 
     assert res.nfev == 1
@@ -259,16 +255,14 @@ def test_early_stop(is_use_numba_jit: bool) -> None:
 
 
 @pytest.mark.parametrize(
-    "x0, expected_msg, is_success, is_use_numba_jit",
+    "x0, expected_msg, is_success",
     (
-        (np.array([-50]), "ABNORMAL_TERMINATION_IN_LNSRCH", False, True),
-        (np.array([2.5]), "CONVERGENCE: REL_REDUCTION_OF_F_<=_FTOL", True, False),
-        (np.array([-50]), "ABNORMAL_TERMINATION_IN_LNSRCH", False, True),
-        (np.array([2.5]), "CONVERGENCE: REL_REDUCTION_OF_F_<=_FTOL", True, False),
+        (np.array([-50]), "ABNORMAL_TERMINATION_IN_LNSRCH", False),
+        (np.array([2.5]), "CONVERGENCE: REL_REDUCTION_OF_F_<=_FTOL", True),
     ),
 )
 def test_abnormal_termination_linesearch(
-    x0: NDArrayFloat, expected_msg: str, is_success, is_use_numba_jit
+    x0: NDArrayFloat, expected_msg: str, is_success
 ) -> None:
     """Abnormal termination."""
 
@@ -286,14 +280,12 @@ def test_abnormal_termination_linesearch(
         jac=jac,
         maxls=5,
         is_check_factorizations=True,
-        is_use_numba_jit=is_use_numba_jit,
     )
     assert res.message == expected_msg
     assert res.success is is_success
 
 
-@pytest.mark.parametrize("is_use_numba_jit", (True, False))
-def test_checkpointing(is_use_numba_jit: bool) -> None:
+def test_checkpointing() -> None:
     # 1) parameters definition
     ftol = 1e-10
     gtol = 1e-10
@@ -320,7 +312,6 @@ def test_checkpointing(is_use_numba_jit: bool) -> None:
         logger=logger,
         iprint=1000,
         is_check_factorizations=True,
-        is_use_numba_jit=is_use_numba_jit,
     )
 
     # test an empty checkpoint
@@ -356,7 +347,6 @@ def test_checkpointing(is_use_numba_jit: bool) -> None:
         iprint=1000,
         is_check_factorizations=True,
         checkpoint=empty_checkpoint,
-        is_use_numba_jit=is_use_numba_jit,
     )
 
     # Non correct checkpoint
@@ -386,7 +376,6 @@ def test_checkpointing(is_use_numba_jit: bool) -> None:
             iprint=1000,
             is_check_factorizations=True,
             checkpoint=wrong_ckp,
-            is_use_numba_jit=is_use_numba_jit,
         )
 
     # optimization with max 10 nfev
@@ -403,7 +392,6 @@ def test_checkpointing(is_use_numba_jit: bool) -> None:
         logger=logger,
         iprint=1000,
         is_check_factorizations=True,
-        is_use_numba_jit=is_use_numba_jit,
     )
 
     assert opt_rosenbrock2.nfev == 8
@@ -449,7 +437,6 @@ def test_checkpointing(is_use_numba_jit: bool) -> None:
         logger=logger,
         iprint=1000,
         checkpoint=opt_rosenbrock2,
-        is_use_numba_jit=is_use_numba_jit,
     )
 
     assert opt_rosenbrock3.nfev == 20
@@ -479,7 +466,6 @@ def test_checkpointing(is_use_numba_jit: bool) -> None:
         logger=logger,
         iprint=1000,
         checkpoint=opt_rosenbrock3,
-        is_use_numba_jit=is_use_numba_jit,
     )
 
     assert opt_rosenbrock4.nfev == 20
@@ -504,7 +490,6 @@ def test_checkpointing(is_use_numba_jit: bool) -> None:
         logger=logger,
         iprint=1000,
         checkpoint=opt_rosenbrock4,
-        is_use_numba_jit=is_use_numba_jit,
     )
 
     assert opt_rosenbrock5.nfev == 20
@@ -513,8 +498,7 @@ def test_checkpointing(is_use_numba_jit: bool) -> None:
     assert opt_rosenbrock5.hess_inv.yk.shape[0] == 3
 
 
-@pytest.mark.parametrize("is_use_numba_jit", (True, False))
-def test_user_callback(is_use_numba_jit: bool) -> None:
+def test_user_callback() -> None:
     # 1) parameters definition
     ftol = 1e-10
     gtol = 1e-10
@@ -547,7 +531,6 @@ def test_user_callback(is_use_numba_jit: bool) -> None:
         iprint=1000,
         is_check_factorizations=True,
         callback=_callback,
-        is_use_numba_jit=is_use_numba_jit,
     )
 
     assert res.nfev == 7
@@ -597,7 +580,6 @@ def test_initialize_X_and_G_restores_correction_pairs(maxiter: int) -> None:
         maxiter=maxiter,
         ftol=0.0,
         gtol=0.0,
-        is_use_numba_jit=False,
     )
     X, G = initialize_X_and_G(res.x, res, 10)
     X.append(res.x)
@@ -614,7 +596,6 @@ def test_stepwise_restarts_match_single_run() -> None:
         jac=rosen_der,
         ftol=0.0,
         gtol=0.0,
-        is_use_numba_jit=False,
     )
     x0 = np.full(10, -1.0)
     ref = solve(x0=x0, maxiter=40)
@@ -625,3 +606,164 @@ def test_stepwise_restarts_match_single_run() -> None:
         x = ckp.x
     np.testing.assert_allclose(ckp.fun, ref.fun, rtol=1e-6)
     np.testing.assert_allclose(ckp.x, ref.x, rtol=1e-6, atol=1e-8)
+
+
+def test_past_gradients_modified_by_update_fun_def(monkeypatch) -> None:
+    """The matrices must be consistent with the sequence given by update_fun_def."""
+    original = main_module.update_lbfgs_matrices
+    n_checks = 0
+
+    def checked_update(xk, gk, X, G, *args, **kwargs):
+        nonlocal n_checks
+        mats = original(xk, gk, X, G, *args, **kwargs)
+        np.testing.assert_allclose(mats.Y.T, np.diff(np.array(G), axis=0), atol=1e-10)
+        np.testing.assert_allclose(mats.S.T, np.diff(np.array(X), axis=0), atol=1e-10)
+        n_checks += 1
+        return mats
+
+    monkeypatch.setattr(main_module, "update_lbfgs_matrices", checked_update)
+
+    weight = 10.0
+    target = np.linspace(-1.0, 1.0, 8)
+    scale = np.linspace(1.0, 50.0, 8)
+
+    def fun(x):
+        return 0.5 * (scale * (x - target)) @ (x - target) + 0.5 * weight * x @ x
+
+    def jac(x):
+        return scale * (x - target) + weight * x
+
+    def update_fun_def(x, f0, f0_old, grad, X, G):
+        # The weight of the regularization decreases
+        nonlocal weight
+        change = -0.5 * weight if weight > 0.1 else 0.0
+        weight += change
+        G = deque([g + change * past_x for past_x, g in zip(X, G)])
+        return f0 + 0.5 * change * x @ x, f0_old, grad + change * x, G
+
+    res = minimize_lbfgsb(
+        x0=np.full(8, 3.0),
+        fun=fun,
+        jac=jac,
+        update_fun_def=update_fun_def,
+        ftol=0.0,
+        gtol=1e-8,
+    )
+    assert n_checks > 5
+    np.testing.assert_allclose(res.x, scale * target / (scale + weight), atol=1e-7)
+
+
+@pytest.mark.parametrize("name", ("update_lbfgs_matrices", "minimize_over_free"))
+def test_restart_when_a_factorization_fails(name: str, monkeypatch) -> None:
+    """The memory is refreshed instead of raising an exception."""
+    if name == "minimize_over_free":
+        name = "minimize_over_free_variables"
+    original = getattr(main_module, name)
+    n_calls = 0
+
+    def fail_once(*args, **kwargs):
+        nonlocal n_calls
+        n_calls += 1
+        if n_calls == 5:
+            raise np.linalg.LinAlgError("not positive definite")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(main_module, name, fail_once)
+    res = minimize_lbfgsb(
+        x0=np.full(4, -1.2),
+        fun=rosen,
+        jac=rosen_der,
+        ftol=0.0,
+        gtol=1e-8,
+        maxiter=200,
+    )
+    assert n_calls > 5
+    np.testing.assert_allclose(res.x, 1.0, atol=1e-6)
+
+
+def test_never_evaluated_out_of_bounds() -> None:
+    lb, ub = -0.7, 0.85
+    n = 30
+
+    def fun(x):
+        assert (x >= lb).all() and (x <= ub).all()
+        return rosen(x)
+
+    for seed in range(5):
+        x0 = np.random.default_rng(seed).uniform(lb, ub, n)
+        res = minimize_lbfgsb(
+            x0=x0,
+            fun=fun,
+            jac=rosen_der,
+            bounds=Bounds(np.full(n, lb), np.full(n, ub)),
+            maxiter=300,
+            ftol=1e-13,
+        )
+        ref = minimize(
+            rosen, x0, jac=rosen_der, bounds=[(lb, ub)] * n, method="L-BFGS-B"
+        )
+        assert res.fun < ref.fun + 1e-3
+        assert res.nfev < 1.5 * ref.nfev + 10
+
+
+def test_wrong_cauchy_method() -> None:
+    with pytest.raises(ValueError, match="`cauchy_method` must be one of"):
+        minimize_lbfgsb(
+            x0=np.ones(2),
+            fun=rosen,
+            jac=rosen_der,
+            cauchy_method="other",  # ty: ignore[invalid-argument-type]
+        )
+
+
+def test_x0_as_list_and_not_modified() -> None:
+    x0 = np.array([-1.0, 2.0])
+    res = minimize_lbfgsb(x0=x0, fun=rosen, jac=rosen_der, maxiter=5)
+    np.testing.assert_array_equal(x0, [-1.0, 2.0])
+    res2 = minimize_lbfgsb(x0=[-1, 2], fun=rosen, jac=rosen_der, maxiter=5)
+    np.testing.assert_array_equal(res.x, res2.x)
+
+
+def test_last_iteration_is_counted() -> None:
+    """The number of iterations is the same as SciPy when stopped by ftol."""
+    scale = np.linspace(1.0, 20.0, 6)
+    n_calls = 0
+
+    def callback(x, state) -> bool:
+        nonlocal n_calls
+        n_calls += 1
+        return False
+
+    def fun(x):
+        return 0.5 * (scale * x) @ x - x.sum()
+
+    def jac(x):
+        return scale * x - 1.0
+
+    x0 = np.full(6, 3.0)
+    res = minimize_lbfgsb(
+        x0=x0, fun=fun, jac=jac, ftol=1e-6, gtol=0.0, callback=callback
+    )
+    ref = minimize(
+        fun, x0, jac=jac, method="L-BFGS-B", options={"ftol": 1e-6, "gtol": 0.0}
+    )
+    assert "REL_REDUCTION_OF_F" in res.message
+    assert (res.nit, res.nfev) == (ref.nit, ref.nfev)
+    assert res.nit == n_calls + 1
+
+    # Same status if the limit is reached at the same time
+    again = minimize_lbfgsb(
+        x0=x0, fun=fun, jac=jac, ftol=1e-6, gtol=0.0, maxiter=res.nit
+    )
+    assert again.message == res.message
+
+
+def test_is_use_numba_jit_is_deprecated() -> None:
+    kwargs: Any = dict(x0=np.full(4, -1.2), fun=rosen, jac=rosen_der, maxiter=10)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        ref = minimize_lbfgsb(**kwargs)
+    for value in (True, False):
+        with pytest.warns(DeprecationWarning, match="`is_use_numba_jit` is deprecated"):
+            res = minimize_lbfgsb(is_use_numba_jit=value, **kwargs)
+        np.testing.assert_array_equal(res.x, ref.x)

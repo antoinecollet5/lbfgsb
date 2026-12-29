@@ -7,7 +7,7 @@ name = "lbfgsb"
 dynamic = ["version"]
 authors = [{ name = "Antoine Collet", email = "antoinecollet5@gmail.com" }]
 readme = "README.rst"
-description = "A python impementation of the famous L-BFGS-B quasi-Newton solver."
+description = "A python implementation of the famous L-BFGS-B quasi-Newton solver."
 keywords = [
     "Limited",
     "Bounded",
@@ -18,7 +18,7 @@ keywords = [
     "L-BFGS-B",
 ]
 license = { file = "LICENSE" }
-dependencies = ["numpy>=1.2", "scipy>=1.6.2", "packaging", "typing_extensions"]
+dependencies = ["numpy>=1.21", "scipy>=1.6.2", "typing_extensions"]
 requires-python = ">=3.7"
 classifiers = [
     "Development Status :: 5 - Production/Stable",
@@ -33,6 +33,8 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Programming Language :: Python :: Free Threading :: 2 - Beta",
 ]
 
 [project.urls]
@@ -61,13 +63,19 @@ dev-dependencies = [
 ]
 
 [project.optional-dependencies]
-all = ['lbfgsb[numba, install, lint, tests, examples, docs]']
-numba = ["numba"]
+all = ['lbfgsb[install, lint, tests, examples, docs]']
+# No longer used. It is kept empty so that "pip install lbfgsb[numba]" still works
+numba = []
+# Not in "all", because they are large. For CuPy, the package depends on the version of
+# CUDA or ROCm: see https://docs.cupy.dev/en/stable/install.html
+jax = ["jax"]
+torch = ["torch"]
+tensorflow = ["tensorflow"]
 docs = [
     "sphinx<9",
-    "nbsphinx",
-    "nbsphinx-link>=1.3.1",
-    "jupyter_sphinx>=0.3.2",
+    # execute and export the notebooks
+    "marimo ; python_version >= '3.10'",
+    "matplotlib",
     "sphinx-jsonschema>=1.15",
     "pygments>=2.11.1",
     "pydata-sphinx-theme",
@@ -82,7 +90,11 @@ tests = [
     "coverage",
     "numdifftools",
 ]
-examples = ["matplotlib", "scooby ; python_version >= '3.10'"]
+examples = [
+    "marimo ; python_version >= '3.10'",
+    "matplotlib",
+    "scooby ; python_version >= '3.10'",
+]
 lint = [
     "pre-commit",
     "pre-commit-hooks",
@@ -138,6 +150,11 @@ line-length = 88
 # Allow unused variables when underscore-prefixed.
 lint.dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
 
+[tool.ruff.lint.per-file-ignores]
+# Text of the notebooks
+"notebooks/*.py" = ["E501"]
+"dev/lbfgsb_dev.py" = ["E501"]
+
 [tool.pylint.LOGGING]
 # Format style used to check logging format string. `old` means using %
 # formatting, `new` is for `{}` formatting,and `fstr` is for f-strings.
@@ -146,3 +163,17 @@ logging-format-style = "fstr"
 # skip assert warnings with codacy
 [tool.bandit]
 skips = ["B101"]
+
+# Optional dependencies: they may not be installed
+[tool.ty.analysis]
+allowed-unresolved-imports = [
+    "cupy.**",
+    "jax.**",
+    "torch.**",
+    "tensorflow.**",
+    "scooby.**",
+    "numdifftools.**",
+    "matplotlib.**",
+    "marimo.**",
+    "sphinx.**",
+]

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2025 Antoine COLLET
+# Copyright (c) 2024-2026 Antoine COLLET
 
 """
 Provide the following benchmark functions and their gradients.
@@ -57,14 +57,14 @@ def ackley_grad(x: NDArrayFloat) -> NDArrayFloat:
     """
     x = np.asarray(x)
     ndim = x.size
-    square_sum = np.square(x).sum()
-    return (
-        4.0
-        * x
-        * np.sqrt(square_sum / ndim)
-        * np.exp(-0.2 * np.sqrt(square_sum / ndim))
-        / square_sum
-    ) - 2.0 * np.pi / ndim * np.sin(2.0 * np.pi * x)
+    rms = np.sqrt(np.square(x).sum() / ndim)
+    if rms == 0.0:
+        # Global minimum, where the function is not differentiable
+        return np.zeros(x.shape)
+    sum2 = 1.0 / ndim * np.cos(2.0 * np.pi * x).sum()
+    grad1 = 4.0 / ndim * x / rms * np.exp(-0.2 * rms)
+    grad2 = 2.0 * np.pi / ndim * np.sin(2.0 * np.pi * x) * np.exp(sum2)
+    return grad1 + grad2
 
 
 def beale(x: NDArrayFloat) -> float:
