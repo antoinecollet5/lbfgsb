@@ -2,8 +2,8 @@
 Changelog
 ==============
 
-Unreleased
-----------
+1.2.0 (2026-12-30)
+------------------
 
 The fixes listed below modify the iterates of the solver, and thus the number of
 iterations and of function evaluations.
