@@ -96,7 +96,8 @@ def _add_operators() -> None:
     def make(op: Any, is_reflected: bool) -> Any:
         def method(self: ndarray, other: Any) -> ndarray:
             a, b = self._a, _unwrap(other)
-            return ndarray(op(b, a) if is_reflected else op(a, b))
+            with np.errstate(all="ignore"):  # there is no warning with CuPy
+                return ndarray(op(b, a) if is_reflected else op(a, b))
 
         return method
 

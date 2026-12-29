@@ -7,6 +7,8 @@ import pickle
 import subprocess
 import sys
 import warnings
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from typing import Any, Callable, Tuple
 
 import numpy as np
@@ -355,3 +357,50 @@ def test_number_of_transfers(monkeypatch: Any) -> None:
     n_transfers, n_iter, _ = (b - a for a, b in zip(*counts))
     assert n_iter == 20
     assert n_transfers / n_iter < 16
+
+
+def test_registration_by_several_threads(lib: Library, monkeypatch: Any) -> None:
+    """The first use of a library can be made by several threads at the same time."""
+    if lib.name == "numpy":
+        pytest.skip("Always registered")
+    lazy = getattr(backend_module, f"_make_{lib.name}_backend")
+    a = lib.asarray(np.ones(3))
+    n_threads = 8
+    with ThreadPoolExecutor(n_threads) as pool:
+        for _ in range(20):
+            monkeypatch.setattr(
+                backend_module, "_REGISTRY", [backend_module.get_numpy_backend()]
+            )
+            monkeypatch.setattr(backend_module, "_LAZY_BACKENDS", {lib.name: lazy})
+            barrier = Barrier(n_threads)
+
+            def get_name(_: int, barrier: Barrier = barrier) -> str:
+                barrier.wait()
+                return get_backend(a).__name__
+
+            assert set(pool.map(get_name, range(n_threads))) == {lib.name}
+            assert len(backend_module._REGISTRY) == 2
+
+
+def test_minimizations_in_parallel(lib: Library) -> None:
+    """Several threads give the same results as a single one."""
+
+    def solve(seed: int) -> Tuple[np.ndarray, int]:
+        fun, jac, bounds = quad_problem(lib, seed)
+        res = minimize_lbfgsb(
+            x0=lib.asarray(np.zeros(N)),
+            fun=fun,
+            jac=jac,
+            bounds=bounds,
+            ftol=0.0,
+            gtol=1e-4,
+            maxiter=30,
+        )
+        return lib.asnumpy(res.x), res.nit
+
+    seeds = [0, 1, 2, 3] * 4
+    expected = [solve(seed) for seed in seeds[:4]] * 4
+    with ThreadPoolExecutor(8) as pool:
+        for (x, nit), (x_ref, nit_ref) in zip(pool.map(solve, seeds), expected):
+            assert nit == nit_ref
+            np.testing.assert_allclose(x, x_ref, rtol=1e-8, atol=1e-10)

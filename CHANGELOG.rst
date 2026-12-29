@@ -18,6 +18,8 @@ Added
 * Data-parallel computation of the generalized Cauchy point, which does not examine the
   breakpoints one after the other. It is exact, contrary to the approximation proposed
   by Fei et al. (2014) for GPUs, which is available with ``cauchy_method="approx"``.
+* Support of Python 3.15, and of the free-threaded builds of Python 3.14 and 3.15
+  (3.14t and 3.15t). Independent minimizations can be run in parallel by several threads.
 * ``dev/benchmark_backends.py``: script comparing the speed of SciPy and of the array
   libraries, which gives a table for the README.
 * ``bounds`` can be an instance of ``scipy.optimize.Bounds``, as documented.

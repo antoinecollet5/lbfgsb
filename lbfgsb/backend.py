@@ -62,6 +62,7 @@ NumPy API), set ``__name__`` and ``__type__``, and give an instance to
 from __future__ import annotations
 
 import sys
+import threading
 import warnings
 from abc import ABC, abstractmethod
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -638,6 +639,8 @@ def _make_tensorflow_backend() -> Backend:
 
 _NUMPY_BACKEND = NumpyBackend()
 _REGISTRY: List[Backend] = [_NUMPY_BACKEND]
+# Several minimizations may be run in parallel by different threads
+_REGISTRY_LOCK = threading.RLock()
 
 # Importing these libraries is slow and may initialize a GPU. An array of these
 # libraries only exists if they are already imported by the user, hence the backends
@@ -658,10 +661,11 @@ def register_backend(backend: Backend) -> None:
     matches several backends, the one with the most specific array type is used, so it
     is possible to register a backend for a subclass of ``numpy.ndarray``.
     """
-    # The built-in one would otherwise be registered later on
-    _LAZY_BACKENDS.pop(backend.__name__, None)
-    _REGISTRY[:] = [b for b in _REGISTRY if b.__name__ != backend.__name__]
-    _REGISTRY.append(backend)
+    with _REGISTRY_LOCK:
+        others = [b for b in _REGISTRY if b.__name__ != backend.__name__]
+        _REGISTRY[:] = [*others, backend]
+        # The built-in one would otherwise be registered later on
+        _LAZY_BACKENDS.pop(backend.__name__, None)
 
 
 def get_backend(*arrays: Any) -> Backend:
@@ -693,13 +697,15 @@ def get_backend(*arrays: Any) -> Backend:
     if all(type(a) is np.ndarray for a in live) and _NUMPY_BACKEND in _REGISTRY:
         return _NUMPY_BACKEND
 
-    for name in [n for n in _LAZY_BACKENDS if n in sys.modules]:
-        try:
-            register_backend(_LAZY_BACKENDS[name]())
-        except (ImportError, AttributeError):  # broken or partially imported library
-            pass
+    with _REGISTRY_LOCK:
+        for name in [n for n in _LAZY_BACKENDS if n in sys.modules]:
+            try:
+                register_backend(_LAZY_BACKENDS[name]())
+            except (ImportError, AttributeError):  # broken or partially imported
+                pass
+        registry = list(_REGISTRY)
 
-    matching = [b for b in _REGISTRY if all(b.is_array(a) for a in live)]
+    matching = [b for b in registry if all(b.is_array(a) for a in live)]
     if matching:
         # The most specific type has the longest method resolution order. The last
         # registered backend wins in case of equality.
@@ -708,7 +714,7 @@ def get_backend(*arrays: Any) -> Backend:
     types = [f"{type(a).__module__}.{type(a).__qualname__}" for a in live]
     raise TypeError(
         f"No registered backend for array types {types}. All arrays must belong to "
-        f"one of the supported libraries: {[b.__name__ for b in _REGISTRY]}. "
+        f"one of the supported libraries: {[b.__name__ for b in registry]}. "
         "Others can be added with lbfgsb.backend.register_backend()."
     )
 
