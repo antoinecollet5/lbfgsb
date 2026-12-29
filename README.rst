@@ -489,6 +489,26 @@ or other dealings in the software.
 By using this software, you agree to accept full responsibility for any consequences,
 and you waive any claims against the authors or contributors.
 
+===============
+👥 Contributors
+===============
+
+- `Antoine COLLET <https://github.com/antoinecollet5>`_: author and maintainer.
+- `Jashcraf <https://github.com/Jashcraf>`_: first implementation of the CuPy backend.
+
+Thanks to `gonzalez-martin <https://github.com/gonzalez-martin>`_, whose
+`bug report <https://github.com/antoinecollet5/lbfgsb/issues/8>`_ led to several fixes.
+
+============
+🤖 Use of AI
+============
+
+`Claude <https://claude.ai>`_, the AI assistant of Anthropic, was used from the end of
+2026 to develop this package: rework of the solver for multiple array libraries and GPUs,
+search and correction of bugs, tests, continuous integration and documentation. The
+results are compared with the ones of SciPy by the tests, and the maintainer remains
+responsible for the code.
+
 ==========
 📧 Contact
 ==========

@@ -15,4 +15,4 @@ Development Lead
 Contributors
 ------------
 
-None yet. Why not be the first?
+* `Jashcraf <https://github.com/Jashcraf>`_: first implementation of the CuPy backend
