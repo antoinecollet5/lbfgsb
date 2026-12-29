@@ -121,16 +121,13 @@ def random_triangular(
 
 @pytest.mark.parametrize("n", [1, 2, 5, 10, 20, 40])
 def test_bmv(n: int) -> None:
-    """Compare with the solution of the dense system."""
+    """The product must be the solution of L @ U @ x = v."""
     L, U = random_triangular(n, seed=n)
     v: NDArrayFloat = np.random.default_rng(n).standard_normal(n)
-
-    ref: NDArrayFloat = np.linalg.solve(U, np.linalg.solve(L, v))
     out: NDArrayFloat = bmv((L, U), v)
 
-    np.testing.assert_allclose(
-        out,
-        ref,
-        rtol=1e-12,
-        atol=1e-12,
-    )
+    # The matrices are ill-conditioned: the error on x depends on the version of LAPACK
+    # and on the processor, but the residuals are always of the order of the rounding
+    # errors made when computing them.
+    scale = np.abs(L) @ (np.abs(U) @ np.abs(out)) + np.abs(v)
+    assert (np.abs(L @ (U @ out) - v) <= 1e-14 * n * scale).all()
