@@ -56,7 +56,7 @@ def _steps_scipy(f, g, stp0, ftol, gtol, xtol, stpmax) -> Tuple[List[float], str
             break
         steps.append(float(stp))
         fv, gv = f(stp), g(stp)
-    return steps, {b"CONV": "CONV", b"WARN": "WARN", b"ERROR": "ERROR"}.get(
+    return steps, {b"CONV": "CONV", b"WARN": "WARN", b"ERRO": "ERROR"}.get(
         task[:4], task[:2].decode()
     )
 
