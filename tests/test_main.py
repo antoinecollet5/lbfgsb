@@ -767,3 +767,99 @@ def test_is_use_numba_jit_is_deprecated() -> None:
         with pytest.warns(DeprecationWarning, match="`is_use_numba_jit` is deprecated"):
             res = minimize_lbfgsb(is_use_numba_jit=value, **kwargs)
         np.testing.assert_array_equal(res.x, ref.x)
+
+
+@pytest.mark.parametrize("problem", ("quadratic_boxed", "quadratic_partial", "rosen"))
+def test_end_to_end_numpy_vs_generic_and_scipy_parity(
+    problem: str, monkeypatch: Any
+) -> None:
+    """End-to-end NumPy fast paths match the generic backend and SciPy L-BFGS-B."""
+    import sys
+
+    from lbfgsb import backend as backend_module
+
+    from . import fake_cupy
+
+    monkeypatch.setattr(backend_module, "_REGISTRY", [*backend_module._REGISTRY])
+    monkeypatch.setitem(sys.modules, "cupy", fake_cupy)
+    backend_module.register_backend(backend_module._make_cupy_backend())
+
+    n = 300  # large enough to exercise argpartition & Gram complements
+    rng = np.random.default_rng(7)
+    if problem.startswith("quadratic"):
+        a = np.logspace(0.0, 2.5, n)
+        b = 5.0 * rng.standard_normal(n)
+        x0 = rng.uniform(-0.3, 0.4, n)
+        bounds = np.empty((n, 2))
+        if problem == "quadratic_boxed":
+            bounds[:] = -0.3, 0.4
+        else:
+            bounds[:] = -np.inf, np.inf
+            bounds[::5] = -0.3, 0.4
+
+        def fun_np(x):
+            ax = a * x
+            return float(np.sum(x * (0.5 * ax - b))), ax - b
+
+        a_cp, b_cp = fake_cupy.asarray(a), fake_cupy.asarray(b)
+
+        def fun_cp(x):
+            ax = a_cp * x
+            return fake_cupy.sum(x * (0.5 * ax - b_cp)), ax - b_cp
+    else:
+        x0 = rng.uniform(-1.5, 0.8, n)
+        bounds = np.empty((n, 2))
+        bounds[:] = -2.0, 0.8
+
+        def fun_np(x):
+            return float(rosen(x)), rosen_der(x)
+
+        zero_cp = fake_cupy.asarray(np.zeros(1))
+
+        def fun_cp(x):
+            head = x[:-1]
+            a_r = x[1:] - head * head
+            b_r = 1.0 - head
+            grad = fake_cupy.concatenate(
+                [zero_cp, 200.0 * a_r]
+            ) - fake_cupy.concatenate([400.0 * head * a_r + 2.0 * b_r, zero_cp])
+            return fake_cupy.sum(100.0 * a_r * a_r + b_r * b_r), grad
+
+    res_np = minimize_lbfgsb(
+        x0=x0,
+        fun=fun_np,
+        jac=True,
+        bounds=bounds,
+        maxiter=25,
+        ftol=0.0,
+        gtol=1e-6,
+        is_check_factorizations=True,
+    )
+    res_cp = minimize_lbfgsb(
+        x0=fake_cupy.asarray(x0),
+        fun=fun_cp,
+        jac=True,
+        bounds=bounds,
+        maxiter=25,
+        ftol=0.0,
+        gtol=1e-6,
+    )
+    res_sp = minimize(
+        fun_np,
+        x0,
+        jac=True,
+        bounds=bounds,
+        method="L-BFGS-B",
+        options={"maxiter": 25, "ftol": 0.0, "gtol": 1e-6},
+    )
+
+    assert (res_np.nit, res_np.nfev, res_np.njev) == (
+        res_cp.nit,
+        res_cp.nfev,
+        res_cp.njev,
+    )
+    np.testing.assert_allclose(res_np.fun, res_cp.fun, rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(
+        res_np.x, fake_cupy.asnumpy(res_cp.x), rtol=1e-7, atol=1e-8
+    )
+    np.testing.assert_allclose(res_np.fun, res_sp.fun, rtol=1e-3, atol=1e-3)

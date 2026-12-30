@@ -243,6 +243,26 @@ def projgr(x: Array, grad: Array, lb: Array, ub: Array) -> float:
         Infinity norm of the projected gradient
     """
     nx = get_backend(x)
+    if nx.is_numpy:
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            x_arr = np.asarray(x, dtype=np.float64)
+            grad_arr = np.asarray(grad, dtype=np.float64)
+            lb_arr = np.asarray(lb, dtype=np.float64)
+            ub_arr = np.asarray(ub, dtype=np.float64)
+            if (
+                x_arr.ndim > 0
+                and x_arr.shape == grad_arr.shape
+                and (lb_arr.ndim == 0 or lb_arr.shape == x_arr.shape)
+                and (ub_arr.ndim == 0 or ub_arr.shape == x_arr.shape)
+            ):
+                tmp = np.subtract(x_arr, grad_arr)
+                np.clip(tmp, lb_arr, ub_arr, out=tmp)
+                tmp -= x_arr
+                np.abs(tmp, out=tmp)
+                return float(tmp.max())
+            return float(
+                np.max(np.abs(np.clip(x_arr - grad_arr, lb_arr, ub_arr) - x_arr))
+            )
     return float(nx.call(_projgr_kernel, x, grad, lb, ub))
 
 

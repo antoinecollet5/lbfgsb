@@ -88,7 +88,7 @@ class LBFGSB_MATRICES:
         """
         if n < 1:
             raise ValueError("n must be an integer > 0.")
-        zeros: Any = np.zeros((n, 1))
+        zeros: Any = np.zeros((n, 1), order="F")
         self.S: Any = (
             zeros if like is None else get_backend(like).from_numpy(zeros, like)
         )
@@ -353,7 +353,54 @@ def update_lbfgs_matrices(
     # (or outer product) form to define the limited-memory matrix Bk in terms of
     # the n x m correction matrices
     nx = get_backend(xk)
-    if is_force_update or not mats.use_factor:
+    if nx.is_numpy:
+        n = xk.shape[0]
+        if is_force_update or not mats.use_factor:
+            # Store S and Y column-major (Fortran order) so tall-skinny BLAS
+            # matrix-vector products (S.T @ v, S @ v) operate on contiguous columns.
+            S = np.empty((n, m), dtype=np.float64, order="F")
+            Y = np.empty((n, m), dtype=np.float64, order="F")
+            for i in range(m):
+                S[:, i] = X[i + 1] - X[i]
+                Y[:, i] = G[i + 1] - G[i]
+            mats.S, mats.Y = S, Y
+            if m == 1:
+                s0, y0 = S[:, 0], Y[:, 0]
+                mats.STS = np.array([[float(np.dot(s0, s0))]])
+                mats.STY = np.array([[float(np.dot(s0, y0))]])
+                mats.YTY = np.array([[float(np.dot(y0, y0))]])
+            else:
+                mats.STS = S.T @ S
+                mats.STY = S.T @ Y
+                mats.YTY = Y.T @ Y
+        else:
+            # The oldest pair is dropped if the memory is full
+            k = mats.S.shape[1] + 1 - m
+            S = np.empty((n, m), dtype=np.float64, order="F")
+            Y = np.empty((n, m), dtype=np.float64, order="F")
+            if m > 1:
+                S[:, :-1] = mats.S[:, k:]
+                Y[:, :-1] = mats.Y[:, k:]
+            s = X[-1] - X[-2]
+            y = G[-1] - G[-2]
+            S[:, -1] = s
+            Y[:, -1] = y
+            mats.S, mats.Y = S, Y
+            sTS = S.T @ s
+            sTY = Y.T @ s
+            yTS = S.T @ y
+            yTY = Y.T @ y
+            for name, row, col in (
+                ("STS", sTS, sTS),
+                ("STY", sTY, yTS),
+                ("YTY", yTY, yTY),
+            ):
+                new = np.empty((m, m))
+                new[:-1, :-1] = getattr(mats, name)[k:, k:]
+                new[-1, :] = row
+                new[:, -1] = col
+                setattr(mats, name, new)
+    elif is_force_update or not mats.use_factor:
         mats.S = nx.concatenate([(X[i + 1] - X[i])[:, None] for i in range(m)], axis=1)
         mats.Y = nx.concatenate([(G[i + 1] - G[i])[:, None] for i in range(m)], axis=1)
         mats.STS, mats.STY, mats.YTY = nx.unpack(
@@ -439,7 +486,12 @@ def is_update_X_and_G(
         Whether the current step as been accepted.
     """
     nx = get_backend(xk)
-    sTy, yTy = nx.unpack(nx.call(_curvature_kernel, xk, gk, x_old, g_old), (), ())
+    if nx.is_numpy:
+        y = gk - g_old
+        sTy = float(np.dot(xk - x_old, y))
+        yTy = float(np.dot(y, y))
+    else:
+        sTy, yTy = nx.unpack(nx.call(_curvature_kernel, xk, gk, x_old, g_old), (), ())
 
     # See eq. (3.9) in [1].
     # One can show that BFGS update (2.19) generates positive definite approximations

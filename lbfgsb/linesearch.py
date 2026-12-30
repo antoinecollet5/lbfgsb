@@ -24,14 +24,14 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import Any, Optional
+from typing import Any, Optional, Tuple
 
 import numpy as np
 
 from lbfgsb.backend import Backend, get_backend
 from lbfgsb.dcsrch import DcsrchState, dcsrch
 from lbfgsb.scalar_function import ScalarFunction
-from lbfgsb.types import Array
+from lbfgsb.types import Array, NDArrayFloat
 
 
 def _start_kernel(
@@ -67,6 +67,41 @@ def _slope_kernel(nx: Backend, g: Array, d: Array) -> Any:
     return nx.pack(g, nx.all(nx.isfinite(g)), nx.dot(g, d))
 
 
+def _start_numpy(
+    x: NDArrayFloat,
+    g: NDArrayFloat,
+    d: NDArrayFloat,
+    lb: NDArrayFloat,
+    ub: NDArrayFloat,
+    need_room: bool = True,
+) -> Tuple[bool, float, float, float, float, float]:
+    """Return initial line-search quantities on NumPy without extra allocations."""
+    x = np.asarray(x, dtype=np.float64)
+    g = np.asarray(g, dtype=np.float64)
+    d = np.asarray(d, dtype=np.float64)
+    lb = np.asarray(lb, dtype=np.float64)
+    ub = np.asarray(ub, dtype=np.float64)
+    max_x = float(np.max(np.abs(x))) if x.size > 0 else 0.0
+    max_d = float(np.max(np.abs(d))) if d.size > 0 else 0.0
+    is_finite = (
+        math.isfinite(max_x) and math.isfinite(max_d) and bool(np.isfinite(g).all())
+    )
+    if not is_finite:
+        return False, np.inf, np.nan, np.nan, max_x, max_d
+    if need_room and d.size > 0:
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            pos = d > 0.0
+            neg = d < 0.0
+            room_arr = np.where(pos, ub, lb)
+            room_arr -= x
+            np.divide(room_arr, d, out=room_arr, where=pos | neg)
+            room_arr[~(pos | neg) | ~(room_arr >= 0.0)] = np.inf
+            room = float(room_arr.min())
+    else:
+        room = np.inf
+    return True, room, float(np.dot(g, d)), float(np.dot(d, d)), max_x, max_d
+
+
 def get_trial_point(x: Array, steplength: float, d: Array, lb: Array, ub: Array) -> Any:
     """
     Return ``x + steplength * d``, projected onto the bounds.
@@ -76,6 +111,10 @@ def get_trial_point(x: Array, steplength: float, d: Array, lb: Array, ub: Array)
     the feasible domain.
     """
     nx = get_backend(x)
+    if nx.is_numpy:
+        out = x + steplength * d
+        np.clip(out, lb, ub, out=out)
+        return out
     return nx.call(_trial_kernel, x, steplength, d, lb, ub)
 
 
@@ -125,6 +164,9 @@ def max_allowed_steplength(
     if n_iter == 0:
         return 1.0
     nx = get_backend(x)
+    if nx.is_numpy:
+        is_finite, room, _, _, _, _ = _start_numpy(x, d, d, lb, ub, need_room=True)
+        return _limit_steplength(is_finite, room, max_steplength, n_iter)
     is_finite, room = nx.unpack(nx.call(_start_kernel, x, d, d, lb, ub), (), ())
     return _limit_steplength(bool(is_finite), room, max_steplength, n_iter)
 
@@ -207,9 +249,14 @@ def line_search(
         return None
 
     nx = get_backend(x0)
-    is_finite, room, dphi0, dd, max_x, max_d = nx.unpack(
-        nx.call(_start_kernel, x0, g0, d, lb, ub), (), (), (), (), (), ()
-    )
+    if nx.is_numpy:
+        is_finite, room, dphi0, dd, max_x, max_d = _start_numpy(
+            x0, g0, d, lb, ub, need_room=above_iter != 0
+        )
+    else:
+        is_finite, room, dphi0, dd, max_x, max_d = nx.unpack(
+            nx.call(_start_kernel, x0, g0, d, lb, ub), (), (), (), (), (), ()
+        )
     if not is_finite:
         return None
 
@@ -252,7 +299,11 @@ def line_search(
         n_eval += 1
         if not math.isfinite(f_new):
             return None
-        is_finite, dphi_new = nx.unpack(nx.call(_slope_kernel, g_new, d), (), ())
+        if nx.is_numpy:
+            is_finite = bool(np.isfinite(g_new).all())
+            dphi_new = float(np.dot(g_new, d))
+        else:
+            is_finite, dphi_new = nx.unpack(nx.call(_slope_kernel, g_new, d), (), ())
         if not is_finite or not math.isfinite(dphi_new):
             return None
 

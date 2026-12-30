@@ -172,6 +172,7 @@ class ScalarFunction:
         finite_diff_rel_step: Optional[ArrayLike],
         finite_diff_bounds: FiniteDiffBounds,
         epsilon: Optional[ArrayLike] = None,
+        _fun_and_grad: Optional[ObjectiveAndGradient] = None,
     ) -> None:
         if not callable(grad) and not _is_fd_method(grad):
             raise ValueError(f"`grad` must be either callable or one of {FD_METHODS}.")
@@ -196,6 +197,8 @@ class ScalarFunction:
 
         self.f: float = float("inf")
         self.g: Any = nx.zeros_like(self.x)
+        self._pending_f: Any = None
+        self._pending_g: Any = None
 
         def fun_wrapped(x: Array) -> Any:
             self.nfev += 1
@@ -209,10 +212,37 @@ class ScalarFunction:
                     "The user-provided objective function must return a scalar value."
                 ) from e
 
+        if _fun_and_grad is not None:
+            combined_fun = _fun_and_grad
+
+            def update_fun() -> None:
+                self.nfev += 1
+                if self._pending_f is not None:
+                    f_raw = self._pending_f
+                    self._pending_f = None
+                else:
+                    f_raw, g_raw = combined_fun(nx.copy(self.x))
+                    self._pending_g = g_raw
+                self.f = to_scalar(_as_real_float, f_raw)
+
+            def update_grad() -> None:
+                self.ngev += 1
+                if self._pending_g is not None:
+                    g_raw = self._pending_g
+                    self._pending_g = None
+                else:
+                    f_raw, g_raw = combined_fun(nx.copy(self.x))
+                    self._pending_f = f_raw
+                self.g = _as_gradient(g_raw, nx, self.x)
+
+            self._update_fun_impl: Callable[[], None] = update_fun
+            self._update_grad_impl: Callable[[], None] = update_grad
+            return
+
         def update_fun() -> None:
             self.f = to_scalar(_as_real_float, fun_wrapped(self.x))
 
-        self._update_fun_impl: Callable[[], None] = update_fun
+        self._update_fun_impl = update_fun
 
         if callable(grad):
             grad_callable = grad
@@ -254,7 +284,7 @@ class ScalarFunction:
                 )
                 self.g = nx.from_numpy(np.atleast_1d(g), self.x)
 
-        self._update_grad_impl: Callable[[], None] = update_grad
+        self._update_grad_impl = update_grad
 
     @staticmethod
     def _bounds_to_host(bounds: Any) -> Any:
@@ -274,6 +304,8 @@ class ScalarFunction:
         self.f_updated = False
         self.g_updated = False
         self.H_updated = False
+        self._pending_f = None
+        self._pending_g = None
 
     def _update_fun(self) -> None:
         if not self.f_updated:
@@ -366,9 +398,11 @@ def prepare_scalar_function(
     """
     scalar_fun: Objective
     grad: GradOption
+    fun_and_grad_fn: Optional[ObjectiveAndGradient] = None
 
     if jac is True:
-        memoized = MemoizedObjectiveAndGradient(cast(ObjectiveAndGradient, fun))
+        fun_and_grad_fn = cast(ObjectiveAndGradient, fun)
+        memoized = MemoizedObjectiveAndGradient(fun_and_grad_fn)
         scalar_fun = memoized.fun
         grad = memoized.grad
 
@@ -401,4 +435,5 @@ def prepare_scalar_function(
         finite_diff_rel_step,
         bounds,
         epsilon=epsilon,
+        _fun_and_grad=fun_and_grad_fn,
     )

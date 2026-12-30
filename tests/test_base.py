@@ -143,8 +143,40 @@ def test_display_start(iprint: int, logger: logging.Logger) -> None:
 
 
 def test_projgr() -> None:
-    """Test the function projgr."""
-    assert projgr is not None
+    """Test the function projgr on 1-D, 0-D, broadcast, and non-finite inputs."""
+    import warnings
+
+    assert projgr(
+        np.array([1.0, 5.0, 6.0]),
+        np.array([1.0, 5.0, 6.0]),
+        np.array([2.0, 2.0, 2.0]),
+        np.array([5.0, 5.0, 5.0]),
+    ) == pytest.approx(4.0)
+
+    # 0-D NumPy arrays must not raise TypeError in np.clip(..., out=tmp)
+    assert projgr(
+        np.array(1.0), np.array(0.5), np.array(0.0), np.array(2.0)
+    ) == pytest.approx(0.5)
+
+    # Scalar bounds broadcast against 1-D arrays, and 0-D x against 1-D bounds
+    assert projgr(
+        np.array([1.0, 2.0]), np.array([0.5, 3.0]), np.array(0.0), np.array(2.0)
+    ) == pytest.approx(2.0)
+    assert projgr(
+        np.array(1.0), np.array(0.5), np.array([0.0, 0.8]), np.array([2.0, 2.0])
+    ) == pytest.approx(0.5)
+
+    # Non-finite inputs suppress invalid/divide/over RuntimeWarnings
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        val = projgr(
+            np.array([np.inf]),
+            np.array([np.inf]),
+            np.array([-np.inf]),
+            np.array([np.inf]),
+        )
+    assert np.isnan(val)
+    assert len(caught) == 0
 
 
 @pytest.mark.parametrize(

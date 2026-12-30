@@ -116,3 +116,190 @@ def test_no_feasible_descent() -> None:
     x_cp, c = get_cauchy_point(x, np.ones(3), x, x + 1.0, LBFGSB_MATRICES(3), -1)
     np.testing.assert_array_equal(x_cp, x)
     np.testing.assert_array_equal(c, 0.0)
+
+
+@pytest.mark.parametrize(
+    "mode", ("unconstrained", "partial_sparse", "partial_half", "boxed", "ties")
+)
+@pytest.mark.parametrize("n_updates", (0, 5))
+def test_cauchy_numpy_large_and_backend_parity(
+    mode: str, n_updates: int, monkeypatch: Any
+) -> None:
+    """NumPy CPU fast path (incl. argpartition & separable M=0) matches generic."""
+    import logging
+    import sys
+
+    from lbfgsb import backend as backend_module
+
+    from . import fake_cupy
+
+    monkeypatch.setattr(backend_module, "_REGISTRY", [*backend_module._REGISTRY])
+    monkeypatch.setitem(sys.modules, "cupy", fake_cupy)
+    backend_module.register_backend(backend_module._make_cupy_backend())
+
+    n = 400  # > _NUMPY_SORT_THRESHOLD (256) so argpartition path is exercised
+    rng = np.random.default_rng(100 + n_updates)
+    a = np.logspace(0.0, 2.0, n)
+    X: deque = deque([rng.standard_normal(n)])
+    G: deque = deque([a * X[0]])
+    mats_np = LBFGSB_MATRICES(n)
+    for _ in range(n_updates):
+        x_new = X[-1] + rng.standard_normal(n) * 0.1
+        mats_np = update_lbfgs_matrices(x_new, a * x_new, X, G, 4, mats_np, False)
+
+    x = rng.uniform(-0.8, 0.8, n)
+    grad = 8.0 * rng.standard_normal(n)
+    lb = np.full(n, -np.inf)
+    ub = np.full(n, np.inf)
+    if mode == "partial_sparse":
+        lb[::10], ub[::10] = -0.9, 0.9
+    elif mode == "partial_half":
+        lb[::2], ub[::2] = -0.9, 0.9
+    elif mode == "boxed":
+        lb[:], ub[:] = -0.9, 0.9
+    elif mode == "ties":
+        x = np.round(2.0 * x) / 2.0
+        grad = np.round(grad)
+        lb[:], ub[:] = -1.0, 1.0
+        lb[::5], ub[1::5] = -np.inf, np.inf
+
+    # Compare NumPy fast path against generic (fake_cupy) backend
+    mats_cp = LBFGSB_MATRICES(n)
+    mats_cp.S = fake_cupy.asarray(mats_np.S)
+    mats_cp.Y = fake_cupy.asarray(mats_np.Y)
+    mats_cp.STS = mats_np.STS.copy()
+    mats_cp.STY = mats_np.STY.copy()
+    mats_cp.YTY = mats_np.YTY.copy()
+    mats_cp.invMfactors = mats_np.invMfactors
+    mats_cp.theta = mats_np.theta
+
+    logger = logging.getLogger("test_cauchy_parity")
+    iprint = 100 if mode == "boxed" else -1
+    x_cp_np, c_np = get_cauchy_point(
+        x, grad, lb, ub, mats_np, iprint=iprint, logger=logger
+    )
+    x_cp_cp, c_cp = get_cauchy_point(
+        fake_cupy.asarray(x),
+        fake_cupy.asarray(grad),
+        fake_cupy.asarray(lb),
+        fake_cupy.asarray(ub),
+        mats_cp,
+        iprint=-1,
+    )
+    x_cp_cp_host = fake_cupy.asnumpy(x_cp_cp)
+
+    np.testing.assert_allclose(x_cp_np, x_cp_cp_host, rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(c_np, c_cp, rtol=1e-10, atol=1e-10)
+    if mode != "ties":
+        active_np = (x_cp_np == lb) | (x_cp_np == ub)
+        active_cp = (x_cp_cp_host == lb) | (x_cp_cp_host == ub)
+        np.testing.assert_array_equal(active_np, active_cp)
+
+    # Also verify against dense reference_cauchy_point
+    B = mats_np.theta * np.eye(n) - mats_np.W @ mats_np.M @ mats_np.W.T
+    expected = reference_cauchy_point(x, grad, lb, ub, B)
+    np.testing.assert_allclose(x_cp_np, expected, rtol=1e-8, atol=1e-8)
+
+
+def test_cauchy_edge_cases_numpy() -> None:
+    """Verify non-finite gradients, integer bounds, and all-breakpoints-passed."""
+    n = 10
+    mats = LBFGSB_MATRICES(n)
+    x = np.zeros(n)
+    lb = np.full(n, -1)  # integer bounds
+    ub = np.full(n, 1)
+
+    # NaN gradient returns x unchanged and zero c
+    grad_nan = np.ones(n)
+    grad_nan[3] = np.nan
+    x_cp, c = get_cauchy_point(x, grad_nan, lb, ub, mats, iprint=-1)
+    np.testing.assert_array_equal(x_cp, x)
+    np.testing.assert_array_equal(c, 0.0)
+
+    # All bounded variables hit bounds before 1/theta (F_star == 0 fallback path)
+    grad_big = np.full(n, 100.0)
+    x_cp_all, _ = get_cauchy_point(x, grad_big, lb, ub, mats, iprint=-1)
+    np.testing.assert_allclose(x_cp_all, -1.0)
+
+    # All bounded variables hit bounds while 1 variable is unbounded
+    lb_mix = np.full(n, -1.0)
+    lb_mix[-1] = -np.inf
+    ub_mix = np.full(n, 1.0)
+    grad_mix = np.full(n, 100.0)
+    grad_mix[-1] = 1.0
+    mats_mix, _, _, _, _ = make_problem(n, seed=3, has_ties=False)
+    x_cp_mix, c_mix = get_cauchy_point(x, grad_mix, lb_mix, ub_mix, mats_mix, iprint=-1)
+    B = mats_mix.theta * np.eye(n) - mats_mix.W @ mats_mix.M @ mats_mix.W.T
+    expected = reference_cauchy_point(x, grad_mix, lb_mix, ub_mix, B)
+    np.testing.assert_allclose(x_cp_mix, expected, atol=1e-8)
+    np.testing.assert_allclose(c_mix, mats_mix.W.T @ (x_cp_mix - x), atol=1e-6)
+
+
+@pytest.mark.parametrize("sign_y", (1.0, -1.0))
+def test_cauchy_tied_breakpoints_straddling_argpartition_blocks(
+    sign_y: float, monkeypatch: Any
+) -> None:
+    """Tied breakpoints straddling block boundaries never stop on dt == 0 intervals."""
+    import sys
+
+    from lbfgsb import backend as backend_module
+
+    from . import fake_cupy
+
+    monkeypatch.setattr(backend_module, "_REGISTRY", [*backend_module._REGISTRY])
+    monkeypatch.setitem(sys.modules, "cupy", fake_cupy)
+    backend_module.register_backend(backend_module._make_cupy_backend())
+
+    n = 400  # > _NUMPY_SORT_THRESHOLD (256) so argpartition splits the 300-tie group
+    s0 = np.zeros(n)
+    y0 = np.zeros(n)
+    s0[0:10] = 1.0
+    y0[0:10] = 1.0
+    s0[10:160] = 0.0
+    y0[10:160] = sign_y * 0.2
+    s0[160:310] = 0.0
+    y0[160:310] = -sign_y * 0.2
+    X: deque = deque([np.zeros(n)])
+    G: deque = deque([np.zeros(n)])
+    mats = update_lbfgs_matrices(s0, y0, X, G, 3, LBFGSB_MATRICES(n), False)
+
+    tau = 0.99 / mats.theta
+    x = np.zeros(n)
+    lb = np.full(n, -1e6)
+    ub = np.full(n, 1e6)
+    grad = np.zeros(n)
+    grad[0:10] = -100.0
+    ub[0:10] = 5.0
+    grad[10:310] = 50.0
+    lb[10:310] = -50.0 * tau  # 300 tied breakpoints at tau
+    grad[310:] = 20.0
+    lb[310:] = -40.0
+
+    B = mats.theta * np.eye(n) - mats.W @ mats.M @ mats.W.T
+    expected = reference_cauchy_point(x, grad, lb, ub, B)
+
+    # Verify both NumPy CPU fast path and generic non-NumPy (_block_kernel) path
+    x_cp_np, c_np = get_cauchy_point(x, grad, lb, ub, mats, iprint=-1)
+    np.testing.assert_allclose(x_cp_np, expected, rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(c_np, mats.W.T @ (x_cp_np - x), rtol=1e-10, atol=1e-10)
+
+    mats_cp = LBFGSB_MATRICES(n)
+    mats_cp.S = fake_cupy.asarray(mats.S)
+    mats_cp.Y = fake_cupy.asarray(mats.Y)
+    mats_cp.STS = mats.STS.copy()
+    mats_cp.STY = mats.STY.copy()
+    mats_cp.YTY = mats.YTY.copy()
+    mats_cp.invMfactors = mats.invMfactors
+    mats_cp.theta = mats.theta
+    x_cp_cp, c_cp = get_cauchy_point(
+        fake_cupy.asarray(x),
+        fake_cupy.asarray(grad),
+        fake_cupy.asarray(lb),
+        fake_cupy.asarray(ub),
+        mats_cp,
+        iprint=-1,
+    )
+    np.testing.assert_allclose(
+        fake_cupy.asnumpy(x_cp_cp), expected, rtol=1e-10, atol=1e-10
+    )
+    np.testing.assert_allclose(c_cp, c_np, rtol=1e-10, atol=1e-10)

@@ -87,3 +87,36 @@ def test_scalar_function_str() -> None:
         match="The user-provided objective function must return a scalar value.",
     ):
         sf.fun(np.array([0.0, 10.0]))
+
+
+def test_memoized_and_jac_true_grad_before_fun() -> None:
+    """Test MemoizedObjectiveAndGradient directly and grad-before-fun with jac=True."""
+    from lbfgsb.scalar_function import MemoizedObjectiveAndGradient
+
+    calls = 0
+
+    def fg(x):
+        nonlocal calls
+        calls += 1
+        x = x.copy()
+        f = float(np.sum(x * x))
+        g = 2.0 * x
+        x[0] = -999.0  # ensure caller's x is protected
+        return f, g
+
+    memo = MemoizedObjectiveAndGradient(fg)
+    x0 = np.array([1.0, 2.0])
+    assert memo.fun(x0) == 5.0
+    np.testing.assert_array_equal(memo.grad(x0), [2.0, 4.0])
+    assert calls == 1
+    assert x0[0] == 1.0
+
+    # Calling grad() before fun() on prepare_scalar_function(..., jac=True)
+    calls = 0
+    sf = prepare_scalar_function(fg, x0, jac=True)
+    g = sf.grad(x0)
+    np.testing.assert_array_equal(g, [2.0, 4.0])
+    assert sf.ngev == 1 and sf.nfev == 0 and calls == 1
+    f = sf.fun(x0)
+    assert f == 5.0
+    assert sf.nfev == 1 and sf.ngev == 1 and calls == 1

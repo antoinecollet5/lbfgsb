@@ -229,10 +229,15 @@ class Backend(ABC):
         out: List[Any] = []
         start = 0
         for shape in shapes:
-            size = int(np.prod(shape, dtype=np.int64))
-            part = host[start : start + size]
-            out.append(float(part[0]) if shape == () else part.reshape(shape).copy())
-            start += size
+            if shape == ():
+                out.append(float(host[start]))
+                start += 1
+            else:
+                size = 1
+                for dim in shape:
+                    size *= dim
+                out.append(host[start : start + size].reshape(shape).copy())
+                start += size
         return out
 
     # -- Execution ---------------------------------------------------------------
@@ -349,6 +354,45 @@ class NumpyBackend(ArrayModuleBackend):
 
     def astype_like(self, a: Any, like: Any) -> Any:
         return np.asarray(a, dtype=like.dtype)
+
+    def pack(self, like: Any, *items: Any) -> Any:
+        """Keep items in a tuple to avoid flattening and copying on the host."""
+        return items
+
+    def unpack(self, packed: Any, *shapes: Tuple[int, ...]) -> List[Any]:
+        """Unpack items from a host tuple without flattening when shapes match."""
+        if not isinstance(packed, tuple):
+            return super().unpack(packed, *shapes)
+        if len(shapes) <= len(packed):
+            out: List[Any] = []
+            matched = True
+            for item, shape in zip(packed, shapes):
+                if shape == ():
+                    if isinstance(item, (float, int, bool, np.generic)):
+                        out.append(float(item))
+                    elif isinstance(item, np.ndarray) and item.ndim == 0:
+                        out.append(float(item))
+                    else:
+                        matched = False
+                        break
+                elif isinstance(item, np.ndarray) and item.shape == shape:
+                    out.append(np.array(item, dtype=np.float64, copy=True))
+                else:
+                    matched = False
+                    break
+            if matched:
+                return out
+        flat = np.concatenate([np.asarray(i, dtype=np.float64).ravel() for i in packed])
+        return super().unpack(flat, *shapes)
+
+    def array_equal(self, a: Any, b: Any) -> bool:
+        if a is b:
+            return True
+        if a.shape != b.shape:
+            return False
+        if a.ndim == 1 and a.size > 0 and a[0] != b[0]:
+            return False
+        return bool(np.array_equal(a, b))
 
     def call(self, kernel: Callable[..., Any], *args: Any) -> Any:
         with np.errstate(divide="ignore", invalid="ignore", over="ignore"):

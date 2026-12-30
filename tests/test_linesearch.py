@@ -227,3 +227,29 @@ def test_standalone_linesearch_unbounded() -> None:
     )
     assert alpha is not None
     assert f_new < f_old
+
+
+def test_linesearch_non_finite_inputs() -> None:
+    """Non-finite inputs return 0.0 max step and None from line_search."""
+    x = np.array([1.0, np.nan])
+    d = np.array([-1.0, -1.0])
+    lb = np.array([-5.0, -5.0])
+    ub = np.array([5.0, 5.0])
+    assert max_allowed_steplength(x, d, lb, ub, 10.0, 1) == 0.0
+
+    sf = ScalarFunction(obj_func, np.array([1.0, 1.0]), obj_grad, None, (lb, ub))
+    assert (
+        line_search(
+            x0=x,
+            f0=1.0,
+            g0=np.array([2.0, 2.0]),
+            d=d,
+            lb=lb,
+            ub=ub,
+            above_iter=1,
+            max_steplength_user=10.0,
+            is_boxed=True,
+            sf=sf,
+        )
+        is None
+    )

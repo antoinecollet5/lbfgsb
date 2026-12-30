@@ -209,8 +209,14 @@ def assemble_k(
     theta: float,
 ) -> NDArrayFloat:
     """Form the matrix K from the products restricted to free/active variables."""
+    m = D.shape[0]
+    K = np.empty((2 * m, 2 * m), dtype=np.float64)
+    K[:m, :m] = -D - YTZZTY / theta
     K21 = L - STZZTY
-    return np.block([[-D - YTZZTY / theta, K21.T], [K21, theta * STAATS]])
+    K[:m, m:] = K21.T
+    K[m:, :m] = K21
+    K[m:, m:] = theta * STAATS
+    return K
 
 
 def form_k_from_wm(
@@ -391,9 +397,31 @@ def _masked_grams(
         # Already known
         return mats.YTY, mats.STY, np.zeros((m, m))
     if nx.is_numpy:
-        # Extracting the rows is faster than masking them
-        Y_free, S_active = mats.Y[is_free], mats.S[~is_free]
-        return Y_free.T @ Y_free, mats.S[is_free].T @ Y_free, S_active.T @ S_active
+        n = is_free.shape[0]
+        n_free = int(np.count_nonzero(is_free))
+        if n_free == 0:
+            return np.zeros((m, m)), np.zeros((m, m)), mats.STS
+        # Compute all three masked products directly without Gram complement
+        # subtraction so YTZZTY and STAATS stay PSD and STZZTY cannot cancel.
+        # When one partition is small (< 25%), zeroing those rows in a C-order
+        # copy avoids gathering the larger partition from Fortran-ordered S/Y.
+        if (n - n_free) * 4 < n:
+            active_idx = np.flatnonzero(~is_free)
+            S_active = mats.S[active_idx]
+            Y_free = mats.Y.copy()
+            Y_free[active_idx, :] = 0.0
+            return Y_free.T @ Y_free, mats.S.T @ Y_free, S_active.T @ S_active
+
+        free_idx = np.flatnonzero(is_free)
+        Y_free = mats.Y[free_idx]
+        S_free = mats.S[free_idx]
+        if n_free * 4 < n:
+            S_active = mats.S.copy()
+            S_active[free_idx, :] = 0.0
+            return Y_free.T @ Y_free, S_free.T @ Y_free, S_active.T @ S_active
+        active_idx = np.flatnonzero(~is_free)
+        S_active = mats.S[active_idx]
+        return Y_free.T @ Y_free, S_free.T @ Y_free, S_active.T @ S_active
     YTZZTY, STZZTY, STAATS = nx.unpack(
         nx.call(_masked_gram_kernel, is_free, mats.Y, mats.S), (m, m), (m, m), (m, m)
     )
@@ -427,6 +455,69 @@ def minimize_over_free_variables(
 
     nx = get_backend(x)
     m = mats.S.shape[1]
+    if nx.is_numpy:
+        x = np.asarray(x, dtype=np.float64)
+        xc = np.asarray(xc, dtype=np.float64)
+        grad = np.asarray(grad, dtype=np.float64)
+        lb = np.asarray(lb, dtype=np.float64)
+        ub = np.asarray(ub, dtype=np.float64)
+        if mats.use_factor:
+            Mc = bmv(mats.invMfactors, c)
+            r = xc - x
+            r -= mats.S @ Mc[m:]
+            r *= mats.theta
+            r += grad
+            r -= mats.Y @ Mc[:m]
+            r[~is_free] = 0.0
+            v = np.empty(2 * m, dtype=np.float64)
+            v[:m] = mats.Y.T @ r
+            v[m:] = mats.theta * (mats.S.T @ r)
+            # Factorization of M^{-1}(I - 1/theta M WT Z @ ZT @ W))
+            K = assemble_k(
+                *_masked_grams(nx, is_free, is_any_active, mats),
+                mats.D,
+                mats.L,
+                mats.theta,
+            )
+            if is_check_factorizations:
+                check_k(K, to_host(mats.W)[is_free].T, mats)
+            LK = factorize_k(K, is_assert_correct=is_check_factorizations)
+            v = solve_triangular(LK, v, lower=True)
+            v[:m] *= -1
+            v = solve_triangular(LK.T, v, lower=False)
+            Wv = mats.Y @ (v[:m] / mats.theta) + mats.S @ v[m:]
+            Wv[~is_free] = 0.0
+            Wv += r
+            Wv *= -1.0 / mats.theta
+            d = Wv
+        else:
+            r = xc - x
+            r *= mats.theta
+            r += grad
+            r[~is_free] = 0.0
+            d = -r / mats.theta
+
+        # Projection of the unconstrained minimizer, as in Morales and Nocedal (2011).
+        # On CPU, return early when x_proj is already a descent direction so the
+        # backtracking division pass is skipped.
+        x_proj = xc + d
+        np.clip(x_proj, lb, ub, out=x_proj)
+        if float(np.dot(x_proj - x, grad)) < 0.0:
+            return x_proj
+
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            pos = d > 0.0
+            neg = d < 0.0
+            step = np.where(pos, ub, lb)
+            step -= xc
+            np.divide(step, d, out=step, where=pos | neg)
+            step[~(pos | neg)] = np.inf
+            alpha = float(step.min())
+            alpha = alpha if alpha < 1.0 else 1.0
+        x_back = xc + alpha * d
+        np.clip(x_back, lb, ub, out=x_back)
+        return x_back
+
     # At iter 0, M is [[0.0]] and so is invMfactors
     Mc = bmv(mats.invMfactors, c) if mats.use_factor else np.zeros(2 * m)
     r, packed = nx.call(
@@ -569,6 +660,9 @@ def get_free_mask(x_cp: Array, lb: Array, ub: Array) -> Tuple[Any, bool, bool]:
     Contrary to :func:`get_freev`, the variables stay on their device.
     """
     nx = get_backend(x_cp)
+    if nx.is_numpy:
+        is_free = (x_cp != ub) & (x_cp != lb)
+        return is_free, bool(is_free.any()), not bool(is_free.all())
     is_free, packed = nx.call(_free_kernel, x_cp, lb, ub)
     is_any_free, is_any_active = nx.unpack(packed, (), ())
     return is_free, bool(is_any_free), bool(is_any_active)
