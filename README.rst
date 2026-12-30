@@ -4,7 +4,7 @@ LBFGSB
 
 |License| |Stars| |Python| |PyPI| |Downloads| |Build Status| |Documentation Status| |Coverage| |Codacy| |Precommit: enabled| |Ruff| |ty| |DOI|
 
-🐍 A Python implementation of the famous L-BFGS-B quasi-Newton solver [1].
+🐍 A Python implementation of the famous L-BFGS-B quasi-Newton solver [1] with multiple backends and GPU support.
 
 This package is a Python port of the famous Limited-memory
 Broyden-Fletcher-Goldfarb-Shanno algorithm with bound constraints, L-BFGS-B,
@@ -48,20 +48,20 @@ In this context, the objectives of this package are:
 - Support on-the-fly updates of the stored gradient sequence, useful for
   adaptive objective functions such as dynamically weighted regularized
   problems.
-- Use logging rather than ``print`` statements for better integration in larger
+- Use logging rather than :code:`print` statements for better integration in larger
   applications.
 
 ===============
 🚀 Quick start
 ===============
 
-To install `lbfgsb`, the easiest way is through `pip`:
+To install :code:`lbfgsb`, the easiest way is through :code:`pip`:
 
 .. code-block::
 
     pip install lbfgsb
 
-Or alternatively using `conda`
+Or alternatively using :code:`conda`
 
 .. code-block::
 
@@ -81,53 +81,53 @@ Once the installation is done, given an optimization problem defined by an objec
    from lbfgsb.types import NDArrayFloat  # for type hints, numpy array of floats
 
 
-    def rosenbrock(x: NDArrayFloat) -> float:
-        """
-        The Rosenbrock function.
+   def rosenbrock(x: NDArrayFloat) -> float:
+       """
+       The Rosenbrock function.
 
-        Parameters
-        ----------
-        x : array_like
-        Array of of points at which the Rosenbrock function is to be computed.
-        It can be of shape (m,) or (m, n), m being the number of variables per vector
-        of parameters and n the number of different vectors.
+       Parameters
+       ----------
+       x : array_like
+       Array of of points at which the Rosenbrock function is to be computed.
+       It can be of shape (m,) or (m, n), m being the number of variables per vector
+       of parameters and n the number of different vectors.
 
-        Returns
-        -------
-        float
-            The gradient of the Rosenbrock function with size (n,).
+       Returns
+       -------
+       float
+           The gradient of the Rosenbrock function with size (n,).
 
-        """
-        x = np.asarray(x)
-        sum1 = ((x[1:] - x[:-1] ** 2.0) ** 2.0).sum(axis=0)
-        sum2 = np.square(1.0 - x[:-1]).sum(axis=0)
-        return 100.0 * sum1 + sum2
+       """
+       x = np.asarray(x)
+       sum1 = ((x[1:] - x[:-1] ** 2.0) ** 2.0).sum(axis=0)
+       sum2 = np.square(1.0 - x[:-1]).sum(axis=0)
+       return 100.0 * sum1 + sum2
 
 
-    def rosenbrock_grad(x: NDArrayFloat) -> NDArrayFloat:
-        """
-        The gradient of the Rosenbrock function.
+   def rosenbrock_grad(x: NDArrayFloat) -> NDArrayFloat:
+       """
+       The gradient of the Rosenbrock function.
 
-        Parameters
-        ----------
-        x : array_like
-        Array of of points at which the Rosenbrock function is to be computed.
-        It can be of shape (m,) or (m, n), m being the number of variables per vector
-        of parameters and n the number of different vectors.
+       Parameters
+       ----------
+       x : array_like
+       Array of of points at which the Rosenbrock function is to be computed.
+       It can be of shape (m,) or (m, n), m being the number of variables per vector
+       of parameters and n the number of different vectors.
 
-        Returns
-        -------
-        NDArrayFloat
-            The gradient(s) of the Rosenbrock function with the same shapes as the input x.
-        """
-        x = np.asarray(x)
-        g = np.zeros(x.shape)
-        # derivation of sum1
-        g[1:] += 100.0 * (2.0 * x[1:] - 2.0 * x[:-1] ** 2.0)
-        g[:-1] += 100.0 * (-4.0 * x[1:] * x[:-1] + 4.0 * x[:-1] ** 3.0)
-        # derivation of sum2
-        g[:-1] += 2.0 * (x[:-1] - 1.0)
-        return g
+       Returns
+       -------
+       NDArrayFloat
+           The gradient(s) of the Rosenbrock function with the same shapes as the input x.
+       """
+       x = np.asarray(x)
+       g = np.zeros(x.shape)
+       # derivation of sum1
+       g[1:] += 100.0 * (2.0 * x[1:] - 2.0 * x[:-1] ** 2.0)
+       g[:-1] += 100.0 * (-4.0 * x[1:] * x[:-1] + 4.0 * x[:-1] ** 3.0)
+       # derivation of sum2
+       g[:-1] += 2.0 * (x[:-1] - 1.0)
+       return g
 
    lb = np.array([-2, -2])  # lower bounds
    ub = np.array([2, 2])  # upper bounds
@@ -144,7 +144,7 @@ The optimal solution can be found following:
      x0=x0, fun=rosenbrock, jac=rosenbrock_grad, bounds=bounds, ftol=1e-5, gtol=1e-5
    )
 
-``minimize_lbfgsb`` returns an `OptimalResult` instance (from `Scipy <https://docs.scipy.org/doc/scipy/reference/optimize.minimize-lbfgsb.html>`_) that contains the results of the optimization:
+:code:`minimize_lbfgsb` returns an :code:`OptimizeResult` instance (from `Scipy <https://docs.scipy.org/doc/scipy/reference/optimize.minimize-lbfgsb.html>`_) that contains the results of the optimization:
 
 .. code-block::
 
@@ -159,7 +159,7 @@ The optimal solution can be found following:
     nfev: 21
     njev: 21
 
-Note that unlike `minimize` from scipy, `minimize_lbfgsb` does not accept `args` nor `kwargs`. Hence you will have to define
+Note that unlike :code:`minimize` from scipy, :code:`minimize_lbfgsb` does not accept :code:`args` nor :code:`kwargs`. Hence you will have to define
 wrappers if needed.
 
 .. code-block:: python
@@ -208,10 +208,10 @@ characteristics and the versions of the libraries:
 🧮 Array backends (GPU)
 =======================
 
-``minimize_lbfgsb`` works with `NumPy <https://numpy.org>`_, `CuPy <https://cupy.dev>`_,
+:code:`minimize_lbfgsb` works with `NumPy <https://numpy.org>`_, `CuPy <https://cupy.dev>`_,
 `JAX <https://docs.jax.dev>`_, `PyTorch <https://pytorch.org>`_ and
 `TensorFlow <https://www.tensorflow.org>`_ arrays. There is nothing to configure: the library is
-inferred from the type of ``x0``, and the computations are performed on its device. The
+inferred from the type of :code:`x0`, and the computations are performed on its device. The
 objective function and its gradient receive and return arrays of the same type.
 
 .. code-block:: python
@@ -247,9 +247,9 @@ objective function and its gradient receive and return arrays of the same type.
 The algorithm is adapted to GPUs:
 
 - vectors with the size of the problem never leave the device, while the matrices of size
-  ``2 * maxcor``, too small for a GPU, are factorized on the CPU;
+  :code:`2 * maxcor`, too small for a GPU, are factorized on the CPU;
 - the generalized Cauchy point is computed with sorts and prefix sums rather than with a
-  loop over the variables. ``cauchy_method="approx"`` gives the cheaper approximation of
+  loop over the variables. :code:`cauchy_method="approx"` gives the cheaper approximation of
   `Fei et al. (2014) <https://doi.org/10.1016/j.cag.2014.01.002>`_;
 - all array shapes are static, and the number of transfers between the device and the
   host is around 12 per iteration, whatever the size of the problem.
@@ -258,7 +258,7 @@ A GPU is only interesting for large problems: for less than a few tens of thousa
 variables, NumPy is usually faster. Single precision is supported, except with
 NumPy, but is less accurate.
 
-Other libraries can be supported with ``lbfgsb.backend.register_backend``.
+Other libraries can be supported with :code:`lbfgsb.backend.register_backend`.
 
 ===================
 🛠️ Unique features
@@ -270,11 +270,11 @@ Here are some of the unique features that this implementation provides (to the b
 -----------------
 
 In quasi-Newtons (L-BFGS-B is one of them), the inverse of the Hessian is approximated from the
-series of the (`m` last) past gradients. If the optimization is stopped, the history is lost and restarting
+series of the (:code:`m` last) past gradients. If the optimization is stopped, the history is lost and restarting
 the optimization would results in a slower convergence (more total objective function and gradient calls) because
 the inverse Hessian would be reinitiated as the identity.
 
-Let's take the previous example with the rosenbrock objective function. But this time, the process is stopped after three calls of the function (`maxfun=3`)
+Let's take the previous example with the rosenbrock objective function. But this time, the process is stopped after three calls of the function (:code:`maxfun=3`)
 
 .. code-block:: python
 
@@ -304,7 +304,7 @@ It yields
     nfev: 3
     njev: 3
 
-Resuming the minimization from the previous parameters state (`x0=res_3_fun.x`):
+Resuming the minimization from the previous parameters state (:code:`x0=res_3_fun.x`):
 
 .. code-block:: python
 
@@ -333,8 +333,8 @@ gives
     nfev: 23
     njev: 23
 
-One can see that the total number of calls to the objective function and to its gradient is higher (`3+23 = 26` vs `21` originally).
-In addition, one needs to compute it manually because it looses track of the state when restarting `L-BFGS-B`.
+One can see that the total number of calls to the objective function and to its gradient is higher (3 + 23 = 26 vs 21 originally).
+In addition, one needs to compute it manually because it looses track of the state when restarting L-BFGS-B.
 Also one sees that the final result is different.
 
 With the checkpointing, it is possible to restore the last state in a straightforward manner and obtain strictly the same results:
@@ -368,7 +368,7 @@ yields
     nfev: 21
     njev: 21
 
-Note that this time, we keep track of `nfev` and `njev`. In addition, the results is strictly the same as minimizing the function in
+Note that this time, we keep track of :code:`nfev` and :code:`njev`. In addition, the results is strictly the same as minimizing the function in
 a single run. This can be pretty useful if computing the objective function and its gradient is expensive but one
 is not so sure about what stopping criteria to use. TODO: add something about use case for scaling.
 
@@ -385,7 +385,7 @@ Our implementation of L-BFGS-B allows to use several standard stop criteria:
 
 The callback mechanism allows to enhance these possibilities and define custom stopping criteria.
 For example, one can redefine the criterion based on the number of objective function evaluations
-(`maxfun`). If the algorithm should stop, the callback must return `True`.
+(:code:`maxfun`). If the algorithm should stop, the callback must return :code:`True`.
 
 .. code-block:: python
 
@@ -431,12 +431,12 @@ yields
 Function to update the gradient sequence. This allows changing the objective function definition on the fly.
 In the first place this functionality is dedicated to regularized problems for which the
 regularization weight is computed while optimizing the cost function. In order to get a
-Hessian matching the new definition of `fun`, the gradient sequence must be updated.
+Hessian matching the new definition of :code:`fun`, the gradient sequence must be updated.
 
 .. code-block::
 
-    ``update_fun_def(x, f0, f0_old, grad, x_deque, grad_deque)
-    -> f0, f0_old, grad, updated grad_deque``
+    update_fun_def(x, f0, f0_old, grad, x_deque, grad_deque)
+    -> f0, f0_old, grad, updated grad_deque
 
 🏗️ Complete example with supporting paper coming Q1 2026.
 
@@ -445,7 +445,7 @@ Hessian matching the new definition of `fun`, the gradient sequence must be upda
 ✨ What's new in 1.1.0
 =======================
 
-Version ``1.1.0`` adds SciPy-compatible support for ``jac=True``. The objective
+Version :code:`1.1.0` adds SciPy-compatible support for :code:`jac=True`. The objective
 function may now return both the scalar objective value and its gradient:
 
 .. code-block:: python
@@ -462,7 +462,7 @@ function may now return both the scalar objective value and its gradient:
     )
 
 This release also improves static typing support, including compatibility with
-``ty``, and makes the line-search and scalar-function wrappers more robust in
+:code:`ty`, and makes the line-search and scalar-function wrappers more robust in
 numerically degenerate cases.
 
 ===========
