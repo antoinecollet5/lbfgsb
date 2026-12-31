@@ -195,7 +195,7 @@ def _block_kernel(
     f_second = nx.where(f_second > f2_min, f_second, f2_min)
     dt_min = -f_prime / f_second
 
-    is_gcp = is_valid & (dt_min < dt)
+    is_gcp = is_valid & (dt > 0.0) & (dt_min < dt)
     j = nx.argmax(is_gcp)
     return nx.pack(
         t,

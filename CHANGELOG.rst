@@ -2,6 +2,17 @@
 Changelog
 ==============
 
+Unreleased
+----------
+
+Fixed
+~~~~~
+
+* Generalized Cauchy point: ignore zero-length intervals (``dt == 0``) between tied
+  breakpoints in ``_block_kernel`` so an intermediate partial-subset derivative
+  cannot trigger an early stop with a negative local minimizer. This fix may change
+  the solver iterates on problems with tied breakpoints.
+
 1.2.0 (2026-12-30)
 ------------------
 

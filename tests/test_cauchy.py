@@ -116,3 +116,100 @@ def test_no_feasible_descent() -> None:
     x_cp, c = get_cauchy_point(x, np.ones(3), x, x + 1.0, LBFGSB_MATRICES(3), -1)
     np.testing.assert_array_equal(x_cp, x)
     np.testing.assert_array_equal(c, 0.0)
+
+
+@pytest.mark.parametrize("block_size", (64, 1024))
+@pytest.mark.parametrize("sign_y", (1.0, -1.0))
+def test_tied_breakpoints_skip_zero_length_intervals(
+    lib: Library, sign_y: float, block_size: int, monkeypatch: Any
+) -> None:
+    """Zero-length intervals between tied breakpoints never trigger an early stop."""
+    monkeypatch.setattr(cauchy, "_FIRST_BLOCK_SIZE", block_size)
+    monkeypatch.setattr(cauchy, "_BLOCK_GROWTH", 2)
+
+    n = 400
+    s0 = np.zeros(n)
+    y0 = np.zeros(n)
+    s0[0:10] = 1.0
+    y0[0:10] = 1.0
+    # Split the 300 tied variables into opposite-signed halves in y0 so an
+    # intermediate partial-subset derivative flips positive while the true
+    # right-derivative after all tied variables reach their bounds stays negative.
+    y0[10:160] = sign_y * 0.2
+    y0[160:310] = -sign_y * 0.2
+    X: deque = deque([np.zeros(n)])
+    G: deque = deque([np.zeros(n)])
+    mats = update_lbfgs_matrices(s0, y0, X, G, 3, LBFGSB_MATRICES(n), False)
+
+    tau = 0.99 / mats.theta
+    x = np.zeros(n)
+    lb = np.full(n, -1e6)
+    ub = np.full(n, 1e6)
+    grad = np.zeros(n)
+    grad[0:10] = -100.0
+    ub[0:10] = 5.0
+    grad[10:310] = 50.0
+    lb[10:310] = -50.0 * tau  # 300 tied breakpoints at tau
+    grad[310:] = 20.0
+    lb[310:] = -40.0
+
+    B = mats.theta * np.eye(n) - mats.W @ mats.M @ mats.W.T
+    expected = reference_cauchy_point(x, grad, lb, ub, B)
+    W = np.hstack([mats.Y, mats.theta * mats.S])
+
+    mats.S, mats.Y = lib.asarray(mats.S), lib.asarray(mats.Y)
+    args = [lib.asarray(a) for a in (x, grad, lb, ub)]
+    x_cp, c = get_cauchy_point(*args, mats, iprint=-1)
+    x_cp_host = lib.asnumpy(x_cp)
+
+    np.testing.assert_allclose(x_cp_host, expected, rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(c, W.T @ (x_cp_host - x), rtol=1e-10, atol=1e-10)
+
+
+@pytest.mark.parametrize("tail_bounded", (True, False))
+def test_tied_breakpoints_minimizer_at_tie(
+    lib: Library, tail_bounded: bool, monkeypatch: Any
+) -> None:
+    """Legitimate minimizers located exactly at a tied breakpoint are preserved."""
+    monkeypatch.setattr(cauchy, "_FIRST_BLOCK_SIZE", 8)
+    monkeypatch.setattr(cauchy, "_BLOCK_GROWTH", 2)
+
+    n = 30
+    s0 = np.zeros(n)
+    y0 = np.zeros(n)
+    s0[0:5] = 1.0
+    y0[0:5] = 1.0
+    y0[5:25] = 0.25
+    y0[25:30] = 1.5
+    X: deque = deque([np.zeros(n)])
+    G: deque = deque([np.zeros(n)])
+    mats = update_lbfgs_matrices(s0, y0, X, G, 3, LBFGSB_MATRICES(n), False)
+
+    # Entering tau = 0.15 the directional derivative is negative, while leaving
+    # tau (after all 20 tied variables hit their bounds) it jumps positive,
+    # placing the exact GCP at the kink t_cp = tau.
+    tau = 0.15
+    x = np.zeros(n)
+    lb = np.full(n, -np.inf)
+    ub = np.full(n, np.inf)
+    grad = np.zeros(n)
+    grad[0:5] = -100.0
+    ub[0:5] = 5.0
+    grad[5:25] = 50.0
+    lb[5:25] = -50.0 * tau  # 20 tied breakpoints at tau
+    grad[25:30] = 2.0
+    if tail_bounded:
+        lb[25:30] = -20.0  # subsequent finite breakpoint after tau
+
+    B = mats.theta * np.eye(n) - mats.W @ mats.M @ mats.W.T
+    expected = reference_cauchy_point(x, grad, lb, ub, B)
+    W = np.hstack([mats.Y, mats.theta * mats.S])
+
+    mats.S, mats.Y = lib.asarray(mats.S), lib.asarray(mats.Y)
+    args = [lib.asarray(a) for a in (x, grad, lb, ub)]
+    x_cp, c = get_cauchy_point(*args, mats, iprint=-1)
+    x_cp_host = lib.asnumpy(x_cp)
+
+    np.testing.assert_allclose(x_cp_host, expected, rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(x_cp_host[25:30], -grad[25:30] * tau, rtol=1e-10)
+    np.testing.assert_allclose(c, W.T @ (x_cp_host - x), rtol=1e-10, atol=1e-10)
