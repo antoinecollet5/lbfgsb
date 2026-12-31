@@ -125,7 +125,7 @@ def test_no_feasible_descent() -> None:
 def test_cauchy_numpy_large_and_backend_parity(
     mode: str, n_updates: int, monkeypatch: Any
 ) -> None:
-    """NumPy CPU fast path (incl. argpartition & separable M=0) matches generic."""
+    """Verify NumPy CPU fast path (argpartition & separable M=0) matches generic."""
     import logging
     import sys
 

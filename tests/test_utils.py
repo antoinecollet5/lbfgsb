@@ -86,7 +86,7 @@ def test_extract_hess_inv_diag_parity_across_updates() -> None:
 
     # Empty dimension (n = 0)
     zero_dim_h = LbfgsInvHessProduct(np.empty((0, 0)), np.empty((0, 0)))
-    assert extract_hess_inv_diag(zero_dim_h).shape == (0,)
+    np.testing.assert_equal(extract_hess_inv_diag(zero_dim_h).shape, (0,))
 
     # 0..2*maxcor updates (partial, full, and wrapped circular buffer)
     maxcor = 6
@@ -171,7 +171,7 @@ def test_extract_hess_inv_diag_ill_conditioned_and_fallbacks() -> None:
     )
     with np.errstate(over="ignore", invalid="ignore"):
         got_inf = extract_hess_inv_diag(h_inf)
-    assert got_inf.shape == (2,)
+    np.testing.assert_equal(got_inf.shape, (2,))
 
 
 def test_extract_hess_inv_diag_stiff_cancellation_and_float32() -> None:
@@ -193,7 +193,7 @@ def test_extract_hess_inv_diag_stiff_cancellation_and_float32() -> None:
         op = LbfgsInvHessProduct(sk, yk)
         got = extract_hess_inv_diag(op)
         expected = _reference_hess_inv_diag(op)
-        assert np.all(got > 0.0)
+        np.testing.assert_array_less(0.0, got)
         assert_allclose(got, expected, rtol=1e-12, atol=0.0)
 
     # float32 sk/yk where LbfgsInvHessProduct computes rho in float32 (rho == [0.])
@@ -228,5 +228,5 @@ def test_extract_hess_inv_diag_stiff_cancellation_and_float32() -> None:
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         got_big_y = extract_hess_inv_diag(op_big_y)
-    assert len(caught) == 0
+    np.testing.assert_equal(len(caught), 0)
     assert_allclose(got_big_y, _reference_hess_inv_diag(op_big_y), rtol=1e-14, atol=0.0)
